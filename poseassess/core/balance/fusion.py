@@ -19,6 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from .board import BoardRegistration
+from .trc import nearest_row
 from .trial import Alignment
 
 G = 9.80665
@@ -73,16 +74,9 @@ class FusedTrial:
 
     def index_for_time(self, trc_time: float) -> int:
         """Row whose ``trc_time`` is nearest to ``trc_time`` (within half a frame), else -1.
-        The 3D View maps its frame i via ``index_for_time(viewer._trc.times[i])``."""
-        tt = self.trc_time
-        if len(tt) == 0 or not np.isfinite(trc_time):
-            return -1
-        i = int(np.clip(np.searchsorted(tt, trc_time), 1, len(tt) - 1)) if len(tt) > 1 else 0
-        if i > 0 and abs(tt[i - 1] - trc_time) <= abs(tt[i] - trc_time):
-            i -= 1
-        dt = np.diff(tt)
-        half = 0.5 * (float(np.median(dt)) if len(dt) else 1.0)
-        return i if abs(tt[i] - trc_time) <= half + 1e-9 else -1
+        The 3D View maps its frame i via ``index_for_time(viewer._trc.times[i])``
+        (``trc.nearest_row``)."""
+        return nearest_row(self.trc_time, trc_time)
 
     def table(self) -> dict[str, np.ndarray]:
         """``{column: (N,) array}`` for ``FUSED_COLUMNS``."""

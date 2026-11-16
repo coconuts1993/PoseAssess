@@ -16,6 +16,16 @@ The GL background renders LIGHT (see the 3D View quirk): use dark / saturated ov
 
 Without balance data (``set_balance`` never called, or ``clear_balance``) no balance GL item is
 created and the balance toggles stay hidden; only the world axes (toggle "Axes") are added.
+
+Centre of mass WITHOUT a fused Wii trial (``set_trc_com``): the 3D View page computes the COM of
+the shown .trc itself (``core.assessment.com_export.com_trajectory``, the same COM as
+``FusedTrial.com_world``) and the viewer draws it with the same "COM" toggle (checked by
+default, like in the Wii mode), mapped to the frame by .trc time (``trc.nearest_row``); the
+read-out line shows its world X / Y / Z. Plumb line: only onto a registered board's top plane
+(board-only trials), as in the Wii mode. Without a board there is none: the floor is not known
+(the grid is drawn at the skeleton's mean marker height, ``Skeleton3DViewer._center``, not at
+world Z = 0, and world Z = 0 is the floor only when the checkerboard lay on it). A fused trial
+always wins: ``set_balance`` with fused data drops the .trc COM.
 """
 
 from __future__ import annotations
@@ -47,6 +57,18 @@ WORLD_AXES_ITEMS = ("world_axes", "world_axes_x", "world_axes_y", "world_axes_z"
 AXIS_COLORS = ("#d62728", "#8cc63f", "#1f5fd6")  # x, y, z (red, lime: not the force green, blue)
 WORLD_AXIS_M = 0.5       # world axes length
 BOARD_AXIS_M = 0.25      # board axes length
+COM_TIP_WII = ("Show the whole-body centre of mass computed from the markers, with its plumb "
+               "line down to the board surface.")
+COM_TIP_TRC = ("Show the whole-body centre of mass computed from the keypoints of this .trc "
+               "(Winter segment model; no force data).")
+COM_TIP_NO_FLOOR = (" No plumb line: without the Wii board the floor is not known (the grid is "
+                    "at the body's mean height, not on the floor).")
+COM_TIP_BOARD = " Plumb line down to the board surface."
+INFO_TIP_WII = ("Wii data of the current frame. ML = medio-lateral (+ = subject's right), AP = "
+                "antero-posterior (+ = front), both in the board frame.")
+INFO_TIP_TRC = ("Centre of mass of the current frame computed from the keypoints of the .trc "
+                "(Winter segment model), in the 3D-pose world frame (axes X / Y / Z, Z up), "
+                "metres: the com_x/y/z_world columns of 6. Results > COM from .trc…")
 
 
 def _rgba(hex_color: str, alpha: float = 1.0) -> tuple[float, float, float, float]:
@@ -92,6 +114,8 @@ class BalanceSkeleton3DViewer(Skeleton3DViewer):
         self._bal_items: dict[str, object] = {}
         self._bal_row = -1
         self._trail_rows = 60
+        # (times (N,), com_world (N,3), mass_fraction (N,)) of the shown .trc, or None
+        self._trc_com: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
 
         # toggles next to "Cameras" (hidden until there is balance data)
         row = self._transport_row()
@@ -104,9 +128,7 @@ class BalanceSkeleton3DViewer(Skeleton3DViewer):
         self.force_check = self._make_toggle(
             "Force", FORCE_COLOR, "Show the vertical ground reaction force as an arrow at the "
             "centre of pressure (0.35 m for 70 kg). The board measures vertical load only.")
-        self.com_check = self._make_toggle(
-            "COM", COM_COLOR, "Show the whole-body centre of mass computed from the markers, "
-            "with its plumb line down to the board surface.")
+        self.com_check = self._make_toggle("COM", COM_COLOR, COM_TIP_WII)
         self._toggles = (self.board_check, self.cop_check, self.force_check, self.com_check)
         for chk in self._toggles:
             row.addWidget(chk)
@@ -126,9 +148,7 @@ class BalanceSkeleton3DViewer(Skeleton3DViewer):
         # per-frame read-out under the legend (hidden until there is fused data)
         self.balance_info = QLabel("")
         self.balance_info.setVisible(False)
-        self.balance_info.setToolTip(
-            "Wii data of the current frame. ML = medio-lateral (+ = subject's right), AP = "
-            "antero-posterior (+ = front), both in the board frame.")
+        self.balance_info.setToolTip(INFO_TIP_WII)
         self.layout().addWidget(self.balance_info)
 
     # ---- construction helpers ------------------------------------------- #
@@ -219,6 +239,8 @@ class BalanceSkeleton3DViewer(Skeleton3DViewer):
             return
         self._fused = fused
         self._board = board
+        if fused is not None:
+            self._trc_com = None  # fused.com_world is the same COM
         self._trail_rows = 60
         if fused is not None:
             dt = np.diff(np.asarray(fused.trc_time, float))
@@ -236,15 +258,51 @@ class BalanceSkeleton3DViewer(Skeleton3DViewer):
         self._update_axes()
         self.cop_check.setVisible(has_cop)
         self.force_check.setVisible(has_force)
-        self.com_check.setVisible(has_com)
-        self.balance_info.setVisible(fused is not None)
+        self.com_check.setVisible(has_com or self.has_trc_com())
+        self.balance_info.setVisible(fused is not None or self.has_trc_com())
+        self._update_tooltips()
         self._update_board_items()
         self._update_balance_frame()
 
+    def set_trc_com(self, times, com_world=None, mass_fraction=None) -> None:
+        """Show the centre of mass computed from the shown .trc itself, for a trial WITHOUT
+        fused Wii data (see the module docstring): ``times`` (N,) .trc Time (s, ascending),
+        ``com_world`` (N,3) Calib world (Z up, NaN rows = no COM), ``mass_fraction`` (N,) or
+        None. ``times`` None drops it. Call after ``load_trc`` (a new .trc drops it) and after
+        ``set_balance`` (a board registration adds the plumb line); ignored while fused Wii
+        data is shown. ValueError for inconsistent shapes (nothing changes then)."""
+        if times is None:
+            self._trc_com = None
+        elif self._fused is not None:
+            return
+        else:
+            tt = np.asarray(times, np.float64).reshape(-1)
+            com = np.asarray(com_world, np.float64)
+            frac = (np.full(len(tt), np.nan) if mass_fraction is None
+                    else np.asarray(mass_fraction, np.float64).reshape(-1))
+            if com.shape != (len(tt), 3) or frac.shape != tt.shape:
+                raise ValueError(f"COM rows {com.shape} / {frac.shape} do not match the "
+                                 f"{len(tt)} times")
+            self._trc_com = (tt, com, frac)
+            self._ensure_items()
+        has = self.has_trc_com()
+        if self._fused is None:
+            self.com_check.setVisible(has)
+            self.balance_info.setVisible(has)
+            if not has:
+                self.balance_info.setText("")
+        self._update_tooltips()
+        self._update_balance_frame()
+
+    def has_trc_com(self) -> bool:
+        """A .trc COM (``set_trc_com``) with at least one finite row is shown."""
+        return self._trc_com is not None and bool(np.isfinite(self._trc_com[1]).all(axis=1).any())
+
     def clear_balance(self) -> None:
-        """Remove all balance overlays."""
+        """Remove all balance overlays (and the .trc COM)."""
         self._fused = None
         self._board = None
+        self._trc_com = None
         self._bal_row = -1
         for item in self._bal_items.values():
             item.setVisible(False)
@@ -252,7 +310,18 @@ class BalanceSkeleton3DViewer(Skeleton3DViewer):
             chk.setVisible(False)
         self.balance_info.setVisible(False)
         self.balance_info.setText("")
+        self._update_tooltips()
         self._update_axes()
+
+    def _update_tooltips(self) -> None:
+        """COM toggle / read-out tooltips for the Wii mode or the .trc COM."""
+        if self._fused is None and self._trc_com is not None:
+            self.com_check.setToolTip(COM_TIP_TRC + (COM_TIP_BOARD if self._board is not None
+                                                     else COM_TIP_NO_FLOOR))
+            self.balance_info.setToolTip(INFO_TIP_TRC)
+        else:
+            self.com_check.setToolTip(COM_TIP_WII)
+            self.balance_info.setToolTip(INFO_TIP_WII)
 
     @property
     def balance_row(self) -> int:
@@ -265,6 +334,8 @@ class BalanceSkeleton3DViewer(Skeleton3DViewer):
     # ---- Skeleton3DViewer overrides -------------------------------------- #
     def load_trc(self, path) -> bool:
         ok = super().load_trc(path)
+        if ok and self._trc_com is not None:
+            self.set_trc_com(None)  # it belongs to the previous .trc
         if ok and self._bal_items:
             self._update_board_items()  # the display transform changed
             self._update_balance_frame()
@@ -434,14 +505,37 @@ class BalanceSkeleton3DViewer(Skeleton3DViewer):
         self._bal_row = row
         self._set_visible(FRAME_ITEMS, False)
         if f is None:
+            self._update_trc_com()
             return
         if row >= 0:
             up_w = _unit(self._board.up_world) if self._board is not None else None
             up_d = self._disp_dir(up_w) if up_w is not None else np.zeros(3)
             self._draw_cop(f, row, up_d)
             self._draw_force(f, row, up_d)
-            self._draw_com(f, row, up_w)
+            self._draw_com(f.com_world[row], up_w)
         self._update_info(f, row)
+
+    def _update_trc_com(self) -> None:
+        """Draw the .trc COM (``set_trc_com``) of the current frame and its read-out."""
+        tc = self._trc_com
+        if tc is None or self._trc is None or not self._trc.n_frames:
+            return
+        from poseassess.core.balance.trc import nearest_row
+
+        times, com_w, frac = tc
+        row = nearest_row(times, float(self._trc.times[self._frame]))
+        com = com_w[row] if row >= 0 else np.full(3, np.nan)
+        up_w = _unit(self._board.up_world) if self._board is not None else None
+        self._draw_com(com, up_w)
+        if not np.isfinite(com).all():
+            self.balance_info.setText("<small>COM (keypoints of the .trc): none for this frame "
+                                      "(trunk missing or under 60 % of the body mass)</small>")
+            return
+        text = (f"<span style='color:{COM_COLOR}'>■</span> COM (keypoints of the .trc) world "
+                f"X {com[0]:+.3f} / Y {com[1]:+.3f} / Z {com[2]:+.3f} m")
+        if np.isfinite(frac[row]) and frac[row] < 0.9995:
+            text += f" · segments of {100 * frac[row]:.0f} % of the body mass"
+        self.balance_info.setText(f"<small>{text}</small>")
 
     def _draw_cop(self, f, row: int, up_d: np.ndarray) -> None:
         if self._board is None or not self.cop_check.isChecked():
@@ -494,10 +588,12 @@ class BalanceSkeleton3DViewer(Skeleton3DViewer):
                                       text=f"{total:.1f} kg · {total * 9.80665:.0f} N")
             it["force_label"].setVisible(True)
 
-    def _draw_com(self, f, row: int, up_w: np.ndarray | None) -> None:
+    def _draw_com(self, com: np.ndarray, up_w: np.ndarray | None) -> None:
+        """COM point (world ``com``, (3,)) and, with a board, its plumb line onto the board's
+        top plane (no plumb line without a board: see the module docstring)."""
         if not self.com_check.isChecked():
             return
-        com = f.com_world[row]
+        com = np.asarray(com, np.float64)
         if not np.isfinite(com).all():
             return
         it = self._bal_items

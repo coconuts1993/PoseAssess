@@ -95,9 +95,12 @@ def test_wrap_box_default_tooltip_and_layout(qapp):
     tip = page.wrap_check.toolTip()
     assert "whole turns" in tip and "400° = 40°" in tip and "jumps by 360°" in tip
     assert page.throwing_btn.isEnabled()  # works without a project / motion
+    assert page.com_btn.isEnabled()
     # the new row sits under the buttons and is narrower: the page does not get wider
+    # (also with "COM from .trc…", see test_gui_com.py)
     assert page._export_opts.indexOf(page.wrap_check) >= 0
     assert page._export_opts.indexOf(page.throwing_btn) >= 0
+    assert page._export_opts.indexOf(page.com_btn) >= 0
     assert page._top_bar.indexOf(page.wrap_check) < 0
     page.show()
     assert page._export_opts.minimumSize().width() < page._top_bar.minimumSize().width()

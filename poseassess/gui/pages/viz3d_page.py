@@ -10,6 +10,13 @@ of pressure, the ground reaction force and the whole-body centre of mass, synchr
 "Wii data" menu loads a Wii file for the trial (a wii.csv or a file of the original Wii program)
 and aligns it (jumps / stomps, or the "Wii offset" box: Wii time = .trc time + offset, applied
 live so the COP can be matched to the feet by eye).
+
+Without a fused Wii trial (no wii/ folder, no recording, a .trc outside pose-3d/, no project, or
+the fusion failed) the whole-body centre of mass is computed from the shown .trc itself
+(``core.assessment.com_export.com_trajectory``, read from the file only when it did not change
+on disk since the viewer loaded it) and shown with the viewer's "COM" toggle and read-out line
+(``BalanceSkeleton3DViewer.set_trc_com``). A COM error never breaks the view: it is logged and
+the COM stays hidden.
 """
 from __future__ import annotations
 
@@ -214,38 +221,62 @@ class Viz3DPage(BasePage):
             self._reload_balance()
 
     def _reload_balance(self) -> None:
-        """Fuse the shown .trc with the trial's Wii recording and draw the overlays."""
+        """Fuse the shown .trc with the trial's Wii recording and draw the overlays; without a
+        fused trial, show the centre of mass of the .trc itself (``_show_trc_com``)."""
         self._balance_dirty = False
         proj = self.state.project
         path = self._balance_path
-        if proj is None or not path or self.viewer._trc is None:
+        if not path or self.viewer._trc is None:
             self.viewer.clear_balance()
             self._show_wii_status(None, "")
             return
         if _mtime_ns(path) != self._balance_mtime:
             # the pipeline wrote a new .trc, but the viewer still plays the old one from
-            # memory: fusing the new file would not match the skeleton on screen
+            # memory: fusing the new file (or its COM) would not match the skeleton on screen
             from poseassess.core.balance.paths import WiiPaths
 
             self.viewer.clear_balance()
-            if WiiPaths(proj).wii_dir.is_dir():
+            if proj is not None and WiiPaths(proj).wii_dir.is_dir():
                 self._show_wii_status("warn", f"Wii: {Path(path).name} changed on disk (pipeline "
                                               "run again?): press Reload to show the new "
                                               "trajectory with its Wii overlays.")
             else:
-                self._show_wii_status(None, "")
+                self._show_wii_status("warn", f"{Path(path).name} changed on disk (pipeline run "
+                                              "again?): press Reload to show the new trajectory "
+                                              "with its centre of mass.")
             return
-        try:
-            level, text, fused, board = self._compute_balance(proj, Path(path))
-        except Exception as e:  # noqa: BLE001  (the Wii must never break the 3D View)
-            log.exception("Wii overlays failed")
-            level, text, fused, board = "warn", f"Wii: overlays unavailable ({e})", None, None
+        level, text, fused, board = None, "", None, None
+        if proj is not None:
+            try:
+                level, text, fused, board = self._compute_balance(proj, Path(path))
+            except Exception as e:  # noqa: BLE001  (the Wii must never break the 3D View)
+                log.exception("Wii overlays failed")
+                level, text, fused, board = "warn", f"Wii: overlays unavailable ({e})", None, None
         if fused is None and board is None:
             self.viewer.clear_balance()
         else:
             self.viewer.set_balance(fused, board)
+        if fused is None:
+            self._show_trc_com(Path(path))
         self._show_wii_status(level, text)
         self._update_wii_controls()
+
+    def _show_trc_com(self, path: Path) -> None:
+        """No fused Wii trial: compute the COM of the shown .trc (unchanged on disk, checked by
+        the caller) and give it to the viewer; on any error log it and hide the COM."""
+        try:
+            from poseassess.core.assessment.com_export import WORLD_COLUMNS, com_trajectory
+
+            com = com_trajectory(path)
+            self.viewer.set_trc_com(com.index.to_numpy(dtype=float),
+                                    com[list(WORLD_COLUMNS)].to_numpy(dtype=float),
+                                    com["mass_fraction"].to_numpy(dtype=float))
+        except ValueError as e:  # no COM in this .trc (e.g. no trunk keypoints)
+            log.info("3D View: no centre of mass for %s: %s", path.name, e)
+            self.viewer.set_trc_com(None)
+        except Exception:  # noqa: BLE001  (the COM must never break the 3D View)
+            log.exception("3D View: centre of mass of %s failed", path.name)
+            self.viewer.set_trc_com(None)
 
     def _compute_balance(self, proj, path: Path):
         """``(level, status text, FusedTrial | None, BoardRegistration | None)``; level None

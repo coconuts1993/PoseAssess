@@ -22,6 +22,12 @@ from .throwing import (
     export_throwing_csv,
     THROWING_COLUMNS,
 )
+from .com_export import (
+    com_trajectory,
+    write_com_csv,
+    export_com_csv,
+    COM_COLUMNS,
+)
 
 __all__ = [
     "read_mot", "MotionData",
@@ -30,4 +36,5 @@ __all__ = [
     "export_angles_csv", "export_summary_csv", "all_coordinate_stats", "export_all",
     "export_values", "wrap_180",
     "throwing_angles", "write_throwing_csv", "export_throwing_csv", "THROWING_COLUMNS",
+    "com_trajectory", "write_com_csv", "export_com_csv", "COM_COLUMNS",
 ]

@@ -7,8 +7,10 @@ report to CSV/JSON. This is the clinical layer that the underlying engines
 
 "Export all angles (CSV)…" writes every coordinate (angles wrapped to −180..180° by default,
 the "Angles in −180..180°" box) and, when the .trc the .mot was computed from is found, the
-throwing angles of ``core.assessment.throwing`` (``<base>_throwing.csv``); "Throwing angles from
-.trc…" writes them for any .trc, without a project or a .mot.
+throwing angles of ``core.assessment.throwing`` (``<base>_throwing.csv``) and the whole-body
+centre of mass of ``core.assessment.com_export`` (``<base>_com.csv``); "Throwing angles from
+.trc…" and "COM from .trc…" write them for any .trc, without a project, a .mot or a Wii
+recording.
 
 The joint angles are in the "Joint angles" tab (unchanged). The "Balance (Wii)" tab holds the
 Wii Balance Board analysis (``BalancePanel``: recording + alignment, COP / COM sway metrics,
@@ -92,9 +94,19 @@ class ResultsPage(BasePage):
             "at 90° abduction, no whole turns).\nWorks with any saved .trc, also without a "
             "project. Writes a CSV (empty cell = undefined, e.g. straight elbow).")
         self.throwing_btn.clicked.connect(self._export_throwing)
+        self.com_btn = QPushButton("COM from .trc…")
+        self.com_btn.setToolTip(
+            "Whole-body centre of mass computed from the 3D keypoints of a .trc (Winter segment "
+            "model), without the Wii Balance Board and without the body mass.\nWrites a CSV: "
+            "com_x/y/z in the .trc axes (Y up, like OpenSim), com_x/y/z_world in the 3D View / "
+            "calibration world (Z up), metres, and mass_fraction (share of the body mass found)."
+            "\nWorks with any saved .trc, also without a project. Empty cell = no centre of "
+            "mass (trunk missing, or under 60% of the body mass found).")
+        self.com_btn.clicked.connect(self._export_com)
         opts.addStretch(1)
         opts.addWidget(self.wrap_check)
         opts.addWidget(self.throwing_btn)
+        opts.addWidget(self.com_btn)
         root.addLayout(opts)
         self._export_opts = opts
 
@@ -285,6 +297,12 @@ class ResultsPage(BasePage):
                 lines.append(f"• {p.name} (throwing angles from {trc.name})")
             except Exception as e:  # noqa: BLE001  (the joint angles are written all the same)
                 lines.append(f"Throwing angles not written ({trc.name}): {e}")
+            from poseassess.core.assessment import export_com_csv
+            try:
+                p = export_com_csv(trc, out_dir / f"{out_stem}_com.csv")
+                lines.append(f"• {p.name} (centre of mass from {trc.name})")
+            except Exception as e:  # noqa: BLE001  (the joint angles are written all the same)
+                lines.append(f"Centre of mass not written ({trc.name}): {e}")
         QMessageBox.information(self, "Export all angles", "\n".join(lines))
 
     def _matching_trc(self) -> Path | None:
@@ -307,25 +325,35 @@ class ResultsPage(BasePage):
                 return p
         return None
 
-    def _export_throwing(self):
-        """"Throwing angles from .trc…": any .trc (start in the project's pose-3d folder) ->
-        a CSV of ``throwing_angles``; works without a project."""
+    def _ask_trc_and_csv(self, what: str, suffix: str) -> tuple[Path, Path] | None:
+        """Ask for a .trc (start in the project's pose-3d folder) and a CSV to write (default
+        ``<project or .trc folder>/<trc stem>_<suffix>.csv``; ".csv" added when missing).
+        ``(trc, csv)``, or None when a dialog was cancelled. Works without a project."""
         proj = self.state.project
         start = str(proj.pose3d_dir) if proj and proj.pose3d_dir.is_dir() else ""
-        f, _ = QFileDialog.getOpenFileName(self, "Throwing angles: choose a .trc file", start,
+        f, _ = QFileDialog.getOpenFileName(self, f"{what}: choose a .trc file", start,
                                            "3D keypoints (*.trc)")
         if not f:
-            return
+            return None
         trc_path = Path(f)
         out_start = str((proj.root if proj else trc_path.parent)
-                        / f"{trc_path.stem}_throwing.csv")
-        out, _ = QFileDialog.getSaveFileName(self, "Save throwing angles (CSV)", out_start,
+                        / f"{trc_path.stem}_{suffix}.csv")
+        out, _ = QFileDialog.getSaveFileName(self, f"Save {what.lower()} (CSV)", out_start,
                                              "CSV (*.csv)")
         if not out:
-            return
+            return None
         out_path = Path(out)
         if out_path.suffix.lower() != ".csv":
             out_path = out_path.with_name(out_path.name + ".csv")
+        return trc_path, out_path
+
+    def _export_throwing(self):
+        """"Throwing angles from .trc…": any .trc -> a CSV of ``throwing_angles``; works
+        without a project."""
+        paths = self._ask_trc_and_csv("Throwing angles", "throwing")
+        if paths is None:
+            return
+        trc_path, out_path = paths
         from poseassess.core.assessment import throwing_angles, write_throwing_csv
         try:
             angles = throwing_angles(trc_path)
@@ -341,6 +369,29 @@ class ResultsPage(BasePage):
             f"L {self._max_text(angles['shoulder_er_l'])}.\n"
             f"Empty cells: undefined (missing keypoints, or an elbow too straight for the "
             f"shoulder rotation).")
+
+    def _export_com(self):
+        """"COM from .trc…": any .trc -> a CSV of ``com_trajectory`` (whole-body centre of
+        mass); works without a project and without a Wii recording."""
+        paths = self._ask_trc_and_csv("Centre of mass", "com")
+        if paths is None:
+            return
+        trc_path, out_path = paths
+        from poseassess.core.assessment import com_trajectory, write_com_csv
+        try:
+            com = com_trajectory(trc_path)
+            write_com_csv(com, out_path)
+        except Exception as e:  # noqa: BLE001
+            QMessageBox.critical(self, "Centre of mass failed", str(e))
+            return
+        n_ok = int(com["mass_fraction"].notna().sum())
+        QMessageBox.information(
+            self, "Centre of mass",
+            f"Wrote {out_path.name} ({len(com)} frames from {trc_path.name}, centre of mass in "
+            f"{n_ok}):\n"
+            f"com_x/y/z: .trc axes (Y up, like OpenSim), m; com_x/y/z_world: 3D View / "
+            f"calibration world (Z up), m; mass_fraction: share of the body mass found.\n"
+            f"Empty cells: no centre of mass (trunk missing, or under 60% of the body mass).")
 
     @staticmethod
     def _max_text(series) -> str:

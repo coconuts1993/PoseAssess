@@ -263,7 +263,9 @@ def test_page_draws_overlays_for_the_demo(qapp, demo_trial):
     page.close()
 
 
-def test_page_is_unchanged_without_wii_data(qapp, project):
+def test_page_without_wii_data_shows_only_the_trc_com(qapp, project):
+    """No Wii data: no Wii overlay, no Wii status, nothing written into the project; only the
+    COM computed from the .trc itself (toggle "COM", details in test_gui_com.py)."""
     from poseassess.gui.state import AppState
     from tests.synth import STANDING, write_trc
 
@@ -276,9 +278,9 @@ def test_page_is_unchanged_without_wii_data(qapp, project):
     state.open_project(project.root)
     pump(0.05)
     assert page.viewer._trc is not None
-    assert not page.viewer.has_balance() and not page.viewer._bal_items
+    assert not page.viewer.has_balance() and page.viewer.has_trc_com()
     assert not page.wii_status.isVisible()
-    assert not any(c.isVisible() for c in page.viewer._toggles)
+    assert [c for c in page.viewer._toggles if c.isVisible()] == [page.viewer.com_check]
     assert not (project.root / "wii").exists()  # nothing written into the project
     page.close()
 

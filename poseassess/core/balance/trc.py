@@ -34,6 +34,21 @@ def yup_to_zup(p: np.ndarray) -> np.ndarray:
     return np.asarray(p, np.float64)[..., list(YUP_TO_ZUP)]
 
 
+def nearest_row(times: np.ndarray, t: float) -> int:
+    """Index of the value of ``times`` (sorted .trc Time column, s) nearest to ``t`` when it is
+    within half a frame (median step), else -1. Used to map a 3D View frame to a row of data
+    computed from a .trc (``FusedTrial.index_for_time``, the .trc COM of the 3D View)."""
+    tt = np.asarray(times, np.float64)
+    if len(tt) == 0 or not np.isfinite(t):
+        return -1
+    i = int(np.clip(np.searchsorted(tt, t), 1, len(tt) - 1)) if len(tt) > 1 else 0
+    if i > 0 and abs(tt[i - 1] - t) <= abs(tt[i] - t):
+        i -= 1
+    dt = np.diff(tt)
+    half = 0.5 * (float(np.median(dt)) if len(dt) else 1.0)
+    return i if abs(tt[i] - t) <= half + 1e-9 else -1
+
+
 def trc_sort_key(p: Path):
     """Same preference as the 3D View (``viz3d_page._trc_sort_key``): filtered first, raw next,
     LSTM-augmented last."""

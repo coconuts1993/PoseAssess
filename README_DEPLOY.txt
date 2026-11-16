@@ -90,6 +90,38 @@ JOINT ANGLES: -180..180 DEG AND THROWING ANGLES (6. RESULTS)
   - Keep the .trc files: the throwing angles can be computed again from them
     at any time.
 
+CENTRE OF MASS (COM) FROM THE .TRC, WITHOUT THE WII BOARD
+---------------------------------------------------------
+The whole-body centre of mass is computed from the 3D keypoints of any .trc
+(Winter 2009 segment model: head, trunk, upper arms, forearms + hands,
+thighs, shanks, feet). No Wii Balance Board and no body mass are needed.
+* 6. Results: "Export all angles (CSV)..." also writes <base>_com.csv when
+  the .trc of the loaded .mot is found (like <base>_throwing.csv); "COM
+  from .trc..." writes it for any .trc you choose (also without a project).
+* 5. 3D View: without Wii data for the trial, the "COM" toggle shows the
+  COM of the shown .trc (violet point) and the line under the viewer shows
+  its world X / Y / Z for the current frame. There is no plumb line without
+  the Wii board (the floor is not known). With Wii data, the 3D View shows
+  the Wii COM exactly as before (the same values).
+* Columns (metres, one row per .trc frame, empty cell = no COM):
+  - time (s);
+  - com_x, com_y, com_z: the axes of the .trc (Pose2Sim: Y up, like
+    OpenSim);
+  - com_x_world, com_y_world, com_z_world: the 3D View / calibration world
+    (axes X / Y / Z of the 3D View, Z up; world X = com_z, world Y = com_x,
+    world Z = com_y); the same values as the com_*_world columns of the Wii
+    fused export;
+  - mass_fraction: share of the body mass whose segments were found (1 =
+    all; at least 0.6). A frame has no COM without both shoulders and both
+    hips, or when less than 60% of the body mass is found.
+* For comparison: an OpenSim BodyKinematics analysis (OpenSim GUI, Tools >
+  Analyze) of kinematics\<name>.osim with kinematics\<name>.mot gives
+  center_of_mass_X/Y/Z in the same axes as com_x/y/z (it uses the mass
+  distribution of the OpenSim model, so expect differences of a few cm).
+* Limits: the keypoints are joint centres from the 2D pose models, not
+  anatomical markers; hands, feet and anything held (ball, glove, bat) are
+  approximate or not modelled; the trunk (shoulders and hips) is needed.
+
 WII BALANCE BOARD (OPTIONAL)
 ----------------------------
 PoseAssess can record a Nintendo Wii Balance Board together with the

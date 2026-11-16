@@ -52,7 +52,9 @@ pipeline, PySide6 GUI, 3D View) and add the Wii Balance Board.
     synchronized with the .trc playback. "Axes": the world frame (Calib.toml origin, X / Y / Z)
     and the board frame (board centre, x right / y front / z up). "Wii data" menu: load a Wii
     file for the trial (auto-align, else offset 0) and a live "Wii offset" box (manual
-    alignment).
+    alignment). Without a fused Wii trial the 3D View still shows the COM, computed from the
+    .trc itself (`core.assessment.com_export.com_trajectory`, identical to `com_world`), with a
+    plumb line only onto a registered board (the floor is not known otherwise).
   - Results: COP sway metrics, COM-COP relation, force plots, and an export of the fused
     per-frame table.
 
