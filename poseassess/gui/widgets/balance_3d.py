@@ -116,6 +116,7 @@ class BalanceSkeleton3DViewer(Skeleton3DViewer):
         self._trail_rows = 60
         # (times (N,), com_world (N,3), mass_fraction (N,)) of the shown .trc, or None
         self._trc_com: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._trc_com_scale = 1.0  # metres per unit of the shown .trc (set_trc_com)
 
         # toggles next to "Cameras" (hidden until there is balance data)
         row = self._transport_row()
@@ -264,13 +265,17 @@ class BalanceSkeleton3DViewer(Skeleton3DViewer):
         self._update_board_items()
         self._update_balance_frame()
 
-    def set_trc_com(self, times, com_world=None, mass_fraction=None) -> None:
+    def set_trc_com(self, times, com_world=None, mass_fraction=None, *,
+                    display_scale: float = 1.0) -> None:
         """Show the centre of mass computed from the shown .trc itself, for a trial WITHOUT
         fused Wii data (see the module docstring): ``times`` (N,) .trc Time (s, ascending),
         ``com_world`` (N,3) Calib world (Z up, NaN rows = no COM), ``mass_fraction`` (N,) or
         None. ``times`` None drops it. Call after ``load_trc`` (a new .trc drops it) and after
         ``set_balance`` (a board registration adds the plumb line); ignored while fused Wii
-        data is shown. ValueError for inconsistent shapes (nothing changes then)."""
+        data is shown. ValueError for inconsistent shapes (nothing changes then).
+        ``display_scale``: metres per unit of the shown .trc (its Units header; the skeleton is
+        drawn in those units): the COM point is drawn at ``com_world / display_scale``, the
+        read-out stays in metres; no plumb line unless it is 1 (the board is in metres)."""
         if times is None:
             self._trc_com = None
         elif self._fused is not None:
@@ -283,7 +288,11 @@ class BalanceSkeleton3DViewer(Skeleton3DViewer):
             if com.shape != (len(tt), 3) or frac.shape != tt.shape:
                 raise ValueError(f"COM rows {com.shape} / {frac.shape} do not match the "
                                  f"{len(tt)} times")
+            scale = float(display_scale)
+            if not (np.isfinite(scale) and scale > 0):
+                raise ValueError(f"display_scale must be > 0, not {display_scale!r}")
             self._trc_com = (tt, com, frac)
+            self._trc_com_scale = scale
             self._ensure_items()
         has = self.has_trc_com()
         if self._fused is None:
@@ -525,8 +534,10 @@ class BalanceSkeleton3DViewer(Skeleton3DViewer):
         times, com_w, frac = tc
         row = nearest_row(times, float(self._trc.times[self._frame]))
         com = com_w[row] if row >= 0 else np.full(3, np.nan)
-        up_w = _unit(self._board.up_world) if self._board is not None else None
-        self._draw_com(com, up_w)
+        scale = self._trc_com_scale
+        up_w = (_unit(self._board.up_world) if self._board is not None and scale == 1.0
+                else None)
+        self._draw_com(com / scale, up_w)
         if not np.isfinite(com).all():
             self.balance_info.setText("<small>COM (keypoints of the .trc): none for this frame "
                                       "(trunk missing or under 60 % of the body mass)</small>")

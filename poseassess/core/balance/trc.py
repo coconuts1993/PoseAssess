@@ -103,6 +103,11 @@ def _num(v: str) -> float:
 _UNIT_SCALE = {"m": 1.0, "meters": 1.0, "metres": 1.0, "dm": 0.1, "cm": 1e-2, "mm": 1e-3}
 
 
+def unit_scale(trc: TrcTrajectories) -> float:
+    """Metres per unit of the file (its ``Units`` header: 1.0 for m, 0.001 for mm, ...)."""
+    return _UNIT_SCALE.get(str(trc.header.get("Units", "m")).strip().lower(), 1.0)
+
+
 def read_trc_full(path: str | Path) -> TrcTrajectories:
     """Read a .trc: tab-split WITHOUT dropping empty fields (missing markers stay in their
     columns; short rows are NaN-padded), Units scaled to metres, Frame# kept (rows without a

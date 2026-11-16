@@ -266,11 +266,16 @@ class Viz3DPage(BasePage):
         the caller) and give it to the viewer; on any error log it and hide the COM."""
         try:
             from poseassess.core.assessment.com_export import WORLD_COLUMNS, com_trajectory
+            from poseassess.core.balance.trc import read_trc_full, unit_scale
 
-            com = com_trajectory(path)
+            trc = read_trc_full(path)
+            com = com_trajectory(trc)
+            # the viewer draws the skeleton in the file's own units (core.trc_io ignores the
+            # Units header), the COM is in metres: draw it in the same units as the skeleton
             self.viewer.set_trc_com(com.index.to_numpy(dtype=float),
                                     com[list(WORLD_COLUMNS)].to_numpy(dtype=float),
-                                    com["mass_fraction"].to_numpy(dtype=float))
+                                    com["mass_fraction"].to_numpy(dtype=float),
+                                    display_scale=unit_scale(trc))
         except ValueError as e:  # no COM in this .trc (e.g. no trunk keypoints)
             log.info("3D View: no centre of mass for %s: %s", path.name, e)
             self.viewer.set_trc_com(None)

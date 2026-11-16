@@ -397,3 +397,41 @@ def test_page_with_wii_is_unchanged_and_falls_back_to_the_trc_com(qapp, demo_tri
     state.notify_balance_changed("trial")
     assert v._fused is None and v.has_trc_com() and "board only" in page.wii_status.text()
     page.close()
+
+
+def test_page_draws_the_com_of_a_mm_trc_with_its_skeleton(qapp, tmp_path):
+    """A .trc in mm (Units header): the viewer draws the skeleton in the file's units, the COM
+    is computed in metres; the point must still sit on the skeleton, the read-out in metres."""
+    from poseassess.gui.state import AppState
+
+    m_trc = _write_standing_trc(tmp_path / "m" / "s.trc")
+    lines = m_trc.read_text().splitlines()
+    head = lines[:5]
+    head[2] = head[2].replace("\tm\t", "\tmm\t")
+    rows = []
+    for ln in lines[5:]:
+        parts = ln.split("\t")
+        rows.append("\t".join(parts[:2] + [f"{float(p) * 1000:.3f}" if p else "" for p in parts[2:]]))
+    mm_trc = tmp_path / "mm" / "s.trc"
+    mm_trc.parent.mkdir()
+    mm_trc.write_text("\n".join(head + rows) + "\n")
+    world_m = _com(m_trc)[WORLD].to_numpy()
+    np.testing.assert_allclose(_com(mm_trc)[WORLD].to_numpy(), world_m, atol=1e-6)
+
+    page = _viz_page(AppState())                   # no project: "Load .trc..." path
+    assert page.viewer.load_trc(str(mm_trc))
+    page._set_balance_source(str(mm_trc))
+    pump(0.05)
+    v = page.viewer
+    assert v.has_trc_com()
+    v._show_frame(4)
+    drawn = v._bal_items["com"].pos.reshape(-1, 3)[0]
+    np.testing.assert_allclose(drawn, _disp(v, world_m[4] * 1000.0)[0], atol=1e-6)
+    hips = (v._pt("RHip") + v._pt("LHip")) / 2       # the skeleton in mm display units
+    assert np.linalg.norm(drawn - hips) < 200.0
+    x, y, z = world_m[4]
+    assert f"X {x:+.3f} / Y {y:+.3f} / Z {z:+.3f} m" in v.balance_info.text()
+    assert not v._bal_items["plumb"].visible()
+    with pytest.raises(ValueError):
+        v.set_trc_com(np.zeros(2), np.zeros((2, 3)), None, display_scale=0.0)
+    page.close()

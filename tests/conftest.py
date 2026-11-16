@@ -86,3 +86,13 @@ def _fresh_pyqtgraph_gl_programs(monkeypatch):
     for prog in getattr(shaders, "Shaders", []):
         monkeypatch.setattr(prog, "prog", None, raising=False)
     yield
+
+
+@pytest.fixture(autouse=True)
+def _fresh_com_log_once(monkeypatch):
+    """``balance.com.center_of_mass`` logs each combination of missing segments once per
+    process (module-level ``_reported``): give every test a fresh set, so tests that expect
+    that log line do not depend on which tests ran before them."""
+    from poseassess.core.balance import com
+
+    monkeypatch.setattr(com, "_reported", set())
