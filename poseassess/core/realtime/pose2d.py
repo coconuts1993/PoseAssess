@@ -11,6 +11,7 @@ install); ``cpu`` always works. ``auto`` takes the first available of cuda, dml,
 from __future__ import annotations
 
 import logging
+import threading
 import time
 
 import numpy as np
@@ -59,6 +60,24 @@ def _provider_list(device: str) -> list:
     return ["CPUExecutionProvider"]
 
 
+_DML_LOCK = threading.Lock()
+
+
+class _LockedSession:
+    """onnxruntime session whose ``run`` is serialised process-wide (DirectML is not safe to
+    call from several threads at once). Everything else is delegated."""
+
+    def __init__(self, sess):
+        self._sess = sess
+
+    def run(self, *a, **kw):
+        with _DML_LOCK:
+            return self._sess.run(*a, **kw)
+
+    def __getattr__(self, name):
+        return getattr(self._sess, name)
+
+
 def _rebind_session(tool, device: str) -> None:
     """Re-create the onnxruntime session of an rtmlib model with ``device``'s providers.
 
@@ -74,7 +93,17 @@ def _rebind_session(tool, device: str) -> None:
             ort.preload_dlls()
         except Exception:  # noqa: BLE001
             log.debug("onnxruntime.preload_dlls failed", exc_info=True)
-    tool.session = ort.InferenceSession(path_or_bytes=path, providers=_provider_list(device))
+    if device == "dml":
+        # DirectML: no memory pattern / parallel execution (onnxruntime requirement), and only
+        # one Run() at a time in the process - two camera threads calling DML sessions
+        # concurrently deadlock or kill the process silently (seen on an RTX 3070 Ti laptop).
+        so = ort.SessionOptions()
+        so.enable_mem_pattern = False
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        tool.session = _LockedSession(
+            ort.InferenceSession(path_or_bytes=path, sess_options=so, providers=_provider_list(device)))
+    else:
+        tool.session = ort.InferenceSession(path_or_bytes=path, providers=_provider_list(device))
     got = tool.session.get_providers()
     if _PROVIDERS[device] not in got:
         log.warning("%s: %s not used (providers %s)", type(tool).__name__, _PROVIDERS[device], got)
