@@ -1,0 +1,84 @@
+# 双目 webcam 实时动作捕捉
+
+两个 webcam → 每路 RTMPose 2D 骨架（HALPE-26）→ 双目 DLT 三角化 3D → One-Euro 平滑 → 膝/髋/肘/踝关节角。
+用的是 `E:\PoseAssess_Portable` 便携包里的 Python 和 RTMPose 模型，不需要另装东西。
+
+## 标定板（A4 打印，选 100% / 实际大小）
+
+| 文件 | 用途 | 规格 |
+|---|---|---|
+| `charuco_7x5_35mm_4X4_50_A4.pdf` | **内参**（2、3 步） | ChArUco 7x5 格，格子 35 mm，24 个角点 |
+| `charuco_4x3_55mm_4X4_50_A4.pdf` | **外参**（4 步） | ChArUco 4x3 格，格子 55 mm，6 个角点，远处也看得清 |
+
+ChArUco 带 ArUco 码，有方向、被遮挡或只拍到一部分也能识别。打印后量一下底部 100 mm 刻度线；
+不准就量格子实际边长，把 bat 里的 `--square`（单位米）改成实测值。纸要平贴在硬板上。
+为什么内参不用 4x3：合成数据测试中，只用 4x3 板（每张 6 个点）标内参时，相机位置误差 2–5 cm、角度误差 2–3°；
+换成 7x5 板标内参后降到约 1 cm、0.2–0.5°。外参继续用大格子的 4x3 板没问题。
+需要别的尺寸：`python make_board_pdf.py --board charuco:6x4 --square 40`。
+
+## 用法（标定分两步：先内参，再外参）
+
+1. **`1_list_cameras.bat`**：列出能用的摄像头索引（每个索引会存一张 `probe_camN.jpg`）。
+   “GoPro Webcam” 是虚拟摄像头，没连 GoPro 时画面全黑，会被标出来。
+2. **`2_intrinsic_cam1.bat` / `3_intrinsic_cam2.bat`**：每台相机单独实时标定内参。
+   用 7x5 ChArUco 板。把棋盘移到画面各处（四角、边缘）、
+   不同距离和倾角；画面上绿色区域是已覆盖范围，右上实时显示 RMS。满 30 张自动计算，
+   结果存 `calib\intrinsic_cam1.toml`。RMS < 0.5 px 很好，> 1 px 建议重做。内参只要相机焦距不变就不用重标。
+   每张采到的棋盘图同时无损保存到 `calib\images\cam1\001.png …`（重拍时旧图自动改名备份）。想剔除坏图或换参数重算，不用再开相机：
+   `python stereo_mocap.py intrinsic --from-images calib\images\cam1 --name cam1`
+3. **`4_extrinsic.bat`**：外参。读取上一步的内参（固定不动），让棋盘被相邻相机同时看到，自动采集；
+   每对相机两两标定，再从 cam1 串起来，最后做一次联合优化（bundle adjustment）。
+   输出 `calib\Calib.toml`（Pose2Sim 格式，cam1 为坐标原点）。相机挪动后只需重做这一步。
+4. **`5_run_live.bat`**：实时运行。窗口左边各路 2D 骨架，右边 3D 骨架（鼠标拖动旋转、滚轮缩放）。
+   - 点画面上的 **START** 按钮（或按 `r`）开始录制，再点 **STOP** 结束。每次录制存成一个文件夹
+     `recordings\session_日期_时间\`：
+     - `cam1_2d.csv`、`cam2_2d.csv`：每路 2D 关键点（像素 x、y、置信度，HALPE-26 共 26 点）
+     - `points3d.csv`、`points3d.trc`：3D 关键点（米，平滑后，坐标系同 Calib.toml；TRC 为 OpenSim/Pose2Sim 常用格式）
+     - `cam1.mp4`、`cam2.mp4`：原始画面，方便以后离线重算（不需要时加 `--no-record-video`）
+     - `Calib.toml` 副本和 `info.txt`（开始/结束时间、帧数）
+   - `空格` 暂停，`q` 退出；退出时打印平均 FPS、延迟、重投影误差、两路抓帧时间差
+   - 加 `--record` 则启动后直接开始录制
+
+摄像头索引不是 0 和 1 时，在命令行给 bat 加参数覆盖即可，例如 `2_intrinsic_cam1.bat --cam 2`。
+
+### 扩展到更多相机
+
+全部流程支持 N 台相机，以 3 台为例：
+
+```
+python stereo_mocap.py intrinsic --cam 2 --name cam3
+python stereo_mocap.py extrinsic --cams 0 1 2 --names cam1 cam2 cam3
+python stereo_mocap.py run --cams 0 1 2
+```
+
+不要求每台相机都和 cam1 有重叠，只要相机之间两两连通（如 cam1–cam2、cam2–cam3）就能串起来。
+也可以直接用 Pose2Sim / PoseAssess 已有的 Calib.toml：`run --calib 路径 --calib-cams cam_1 cam_2`。
+
+## 常用参数（run）
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--width/--height/--fps` | 1280 720 30 | 摄像头分辨率；两个 webcam 插同一个 USB 控制器带宽不够时改 640 480 |
+| `--mode` | lightweight | `balanced` 更准但更慢 |
+| `--det-every` | 10 | 每 N 帧跑一次人体检测，其余帧用骨架跟踪 |
+| `--thr` | 0.4 | 关键点置信度阈值 |
+| `--max-reproj` | 40 | 重投影误差超过 N 像素的关节丢掉 |
+| `--min-cutoff/--beta` | 1.5 / 0.3 | One-Euro 平滑：cutoff 越小越平滑、beta 越大跟手越快 |
+| `--calib-cams` | 全部 | 用标定文件里的哪两个相机，如 `cam_1 cam_2` |
+| `--cams a.mp4 b.mp4` | | 也可以喂两个视频测试 |
+| `--device` | cpu | 装了 `onnxruntime-directml` 后可用 `dml` 走显卡 |
+
+## 已做的验证（2026-12-16）
+
+标定：用合成的 3 台相机棋盘视频（含畸变）测试，内参 fx 误差 < 0.3%，RMS 0.08–0.14 px；
+外参 cam2、cam3 的位置误差约 1–4 mm（cam3 距离 cam1 0.92 m），说明两两标定 + 串联 + 联合优化正确。
+
+实时管线：
+
+本机没检测到真实 webcam，所以用 sub28 `squat_without_chair\withmarker` 的 cam1/cam2 GoPro 视频 + 已有 `calib-2d\Calib.toml` 当作两路输入：
+
+- lightweight：26/26 关节都能三角化，重投影误差中位数 2.4 px，两路 2D 推理并行约 13–25 ms/帧（onnxruntime CPU）
+- balanced：重投影误差 1.6 px，约 30 ms/帧
+- 用视频测时 FPS 只有 10–15，瓶颈是解码 1080p/240fps 的 GoPro 视频，不是模型；实时 webcam 预计可接近 30 fps
+
+注意：两个普通 webcam 没有硬件同步，程序取两路的最新帧，退出时会报告两路时间差（一般 < 1 帧）。快速动作时这会带来一点 3D 误差。
