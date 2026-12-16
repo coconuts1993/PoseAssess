@@ -29,7 +29,9 @@ import cv2
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-DEFAULT_MODEL_DIR = Path(r"E:\PoseAssess_Portable\poseassess\rtmlib\hub\checkpoints")
+DEFAULT_MODEL_DIR = HERE / "models"  # 4 个 onnx 放在脚本旁的 models\；没有则用 PoseAssess 便携包里的
+if not DEFAULT_MODEL_DIR.exists():
+    DEFAULT_MODEL_DIR = Path(r"E:\PoseAssess_Portable\poseassess\rtmlib\hub\checkpoints")
 
 MODELS = {
     # mode: (detector onnx, det input, pose onnx, pose input (w,h))
@@ -64,13 +66,13 @@ def open_camera(src, width, height, fps, backend="dshow"):
     """src: int 索引或视频文件路径"""
     if isinstance(src, int):
         api = {"dshow": cv2.CAP_DSHOW, "msmf": cv2.CAP_MSMF, "any": cv2.CAP_ANY}[backend]
-        cap = cv2.VideoCapture(src, api)
+        # 打开时就传 MJPG/分辨率：OpenCV 5 的 DSHOW 打开后再 set FOURCC 不生效（停在 YUY2，720p 只有 7–12 fps）
+        cap = cv2.VideoCapture(src, api, [cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"),
+                                          cv2.CAP_PROP_FRAME_WIDTH, width, cv2.CAP_PROP_FRAME_HEIGHT, height,
+                                          cv2.CAP_PROP_FPS, fps])
         if not cap.isOpened():
             return None
-        cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))  # 两路 USB 带宽必须用 MJPG
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-        cap.set(cv2.CAP_PROP_FPS, fps)
+        # 打开后不要再 set 分辨率/FOURCC：DSHOW 会重新协商回 YUY2
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         return cap
     cap = cv2.VideoCapture(str(src))
@@ -658,9 +660,30 @@ def make_models(mode, device, model_dir):
     if device == "dml":
         import onnxruntime as ort
         prov = ["DmlExecutionProvider", "CPUExecutionProvider"]
-        det.session = ort.InferenceSession(str(Path(model_dir) / det_f), providers=prov)
-        pose.session = ort.InferenceSession(str(Path(model_dir) / pose_f), providers=prov)
+        so = ort.SessionOptions()  # DirectML 要求：关闭 mem pattern、顺序执行
+        so.enable_mem_pattern = False
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        det.session = _LockedSession(ort.InferenceSession(str(Path(model_dir) / det_f), so, providers=prov))
+        pose.session = _LockedSession(ort.InferenceSession(str(Path(model_dir) / pose_f), so, providers=prov))
     return det, pose
+
+
+_DML_LOCK = threading.Lock()
+
+
+class _LockedSession:
+    """DirectML 下多个线程同时 Run 会死锁/崩溃（实测两路 PoseWorker 卡死），所以全局串行。
+    GPU 上单次推理只有几 ms，串行后两路仍远超 30 fps。"""
+
+    def __init__(self, sess):
+        self._s = sess
+
+    def run(self, *a, **kw):
+        with _DML_LOCK:
+            return self._s.run(*a, **kw)
+
+    def __getattr__(self, name):
+        return getattr(self._s, name)
 
 
 class PoseWorker(threading.Thread):
@@ -808,6 +831,257 @@ def joint_angles(X):
     return out
 
 
+# ================================================================ head pose 3D
+# 头部坐标系（列向量，世界坐标 = Calib.toml 的世界系，自己标定时即 cam1 坐标系）：
+#   f = 前（鼻子方向）, l = 左, u = 上   →  R_head = [f l u]，右手系（f × l = u）
+# 角度 = R_ref^T · R_head 按 ZYX 分解：
+#   yaw   绕上轴，+ = 向左转头
+#   pitch 绕左右轴，+ = 抬头
+#   roll  绕前轴，+ = 头向右肩歪
+# R_ref 默认为“正对 cam1、头正直”（前 = 指向 cam1 的水平方向，上 = 世界上方向）；按 z 后为当时的头部姿态。
+HEAD_IDX = dict(nose=0, leye=1, reye=2, lear=3, rear=4, top=17, neck=18)
+# 标准定义（brief）：左右轴 = 右耳 − 左耳，上轴 = 头顶 − 双耳中点，中心 = 双耳中点。
+# 缺点时的退化组合（左右轴用双眼 / 上轴用 双耳(双眼)中点 − 颈）与标准定义差一个固定旋转（例如用双眼时上轴向后倾 ~30°），
+# 直接切换会让角度跳几十度。所以对每种退化组合保存一个“到标准坐标系”的偏移：
+# 默认值由一个平均头部模型算出，运行中只要标准组合和退化组合同时可用，就在线更新为这个人的真实偏移。
+HEAD_COMBOS = [("ears", "top"), ("ears", "neck"), ("eyes", "top"), ("eyes", "neck")]
+# 平均头部模型（米）：x 前, y 左, z 上，原点 = 双耳中点（只用于退化组合的默认偏移）
+HEAD_MODEL = {0: [0.10, 0.0, -0.01], 1: [0.085, 0.032, 0.025], 2: [0.085, -0.032, 0.025],
+              3: [0.0, 0.075, 0.0], 4: [0.0, -0.075, 0.0], 17: [0.0, 0.0, 0.13], 18: [-0.03, 0.0, -0.15]}
+
+
+def _unit(v):
+    n = np.linalg.norm(v)
+    return v / n if np.isfinite(n) and n > 1e-9 else None
+
+
+def _combo_frame(p, ok, lr, ud):
+    """某一种 (左右轴来源, 上轴来源) 组合的原始坐标系 → (R=[前 左 上], 中心) 或 None"""
+    if lr == "ears":
+        if not (ok["lear"] and ok["rear"]) or not 0.06 < np.linalg.norm(p["rear"] - p["lear"]) < 0.30:
+            return None
+        right, mid = p["rear"] - p["lear"], (p["rear"] + p["lear"]) / 2
+    else:
+        if not (ok["leye"] and ok["reye"]) or not 0.03 < np.linalg.norm(p["reye"] - p["leye"]) < 0.12:
+            return None
+        right, mid = p["reye"] - p["leye"], (p["reye"] + p["leye"]) / 2
+    if ud == "top":
+        up = _unit(p["top"] - mid) if ok["top"] else None
+    else:
+        up = _unit(mid - p["neck"]) if ok["neck"] else None
+    r = _unit(right)
+    if up is None or r is None or abs(float(r @ up)) > 0.7:  # 上轴与左右轴夹角 < ~45° 视为不可靠
+        return None
+    f = _unit(np.cross(up, r))  # 右手系：前 = 上 × 右
+    if f is None:
+        return None
+    u = np.cross(r, f)          # 正交化后的上轴
+    return np.column_stack([f, -r, u]), mid
+
+
+_FLIP_LR = np.diag([-1.0, -1.0, 1.0])  # 左右标签互换：右轴取反 → 前、左取反，上不变
+
+
+def _default_head_offsets():
+    X = np.full((26, 3), np.nan)
+    for j, v in HEAD_MODEL.items():
+        X[j] = v
+    p = {k: X[i] for k, i in HEAD_IDX.items()}
+    ok = {k: True for k in p}
+    Rc, cc = _combo_frame(p, ok, "ears", "top")
+    offs = {}
+    for cb in HEAD_COMBOS:
+        R, c = _combo_frame(p, ok, *cb)
+        offs[cb] = (R.T @ Rc, R.T @ (cc - c))  # R_std = R·Roff ;  c_std = c + R·coff
+    return offs
+
+
+DEFAULT_HEAD_OFFSETS = _default_head_offsets()
+
+
+def head_frame(X, offsets=None):
+    """X: (J,3) 三角化后的 HALPE-26（缺失为 NaN）。
+    返回 dict(center, R, src, flipped, raw) 或 None（点不够/几何不合理 → 无效）。
+    R 的列 = 头部 [前 左 上] 在世界系中的方向；raw = 各可用组合的原始 (R, 中心)，供在线更新偏移。"""
+    offsets = offsets or DEFAULT_HEAD_OFFSETS
+    p = {k: X[i] for k, i in HEAD_IDX.items()}
+    ok = {k: bool(np.isfinite(v).all()) for k, v in p.items()}
+    raw = {}
+    for cb in HEAD_COMBOS:
+        fr = _combo_frame(p, ok, *cb)
+        if fr is not None:
+            raw[cb] = fr
+    if not raw:
+        return None
+    cb = next(c for c in HEAD_COMBOS if c in raw)  # 按优先级取第一个可用组合
+    Rr, cr = raw[cb]
+    Roff, coff = offsets[cb]
+
+    def to_std(Rr_):
+        return Rr_ @ Roff, cr + Rr_ @ coff
+
+    R, c = to_std(Rr)
+    flipped = False
+    if ok["nose"] and float((p["nose"] - c) @ R[:, 0]) < 0:
+        # 前向与“鼻 − 头部中心”不一致：左右标签多半反了（背身/误检），翻转左右后再试
+        R2, c2 = to_std(Rr @ _FLIP_LR)
+        if float((p["nose"] - c2) @ R2[:, 0]) > 0:
+            R, c, flipped = R2, c2, True
+            raw = {k: (v[0] @ _FLIP_LR, v[1]) for k, v in raw.items()}
+        else:
+            return None
+    return dict(center=c, R=R, src="+".join(cb), flipped=flipped, raw=raw)
+
+
+def world_head_ref(up, cam_forward):
+    """“正对相机、头正直”的参考姿态：人的前向 = 指向相机（相机光轴反向）在水平面的投影"""
+    u = _unit(np.asarray(up, float))
+    f = -np.asarray(cam_forward, float)
+    f = _unit(f - u * (f @ u))
+    if f is None:  # 相机竖直朝下/朝上时退化
+        f = _unit(np.cross(u, [1.0, 0, 0])) if abs(u[0]) < 0.9 else _unit(np.cross(u, [0, 1.0, 0]))
+    return np.column_stack([f, np.cross(u, f), u])
+
+
+def euler_zyx(R):
+    """R = Rz(yaw)·Ry(p)·Rx(roll)；返回 (yaw, pitch, roll) 度，pitch 取 −p 使抬头为正"""
+    yaw = np.degrees(np.arctan2(R[1, 0], R[0, 0]))
+    p = np.degrees(np.arcsin(np.clip(-R[2, 0], -1, 1)))
+    roll = np.degrees(np.arctan2(R[2, 1], R[2, 2]))
+    return float(yaw), float(-p), float(roll)
+
+
+def rot_to_quat(R):
+    """返回 (w, x, y, z)"""
+    t = np.trace(R)
+    if t > 0:
+        s = np.sqrt(t + 1.0) * 2
+        q = [0.25 * s, (R[2, 1] - R[1, 2]) / s, (R[0, 2] - R[2, 0]) / s, (R[1, 0] - R[0, 1]) / s]
+    elif R[0, 0] > R[1, 1] and R[0, 0] > R[2, 2]:
+        s = np.sqrt(1.0 + R[0, 0] - R[1, 1] - R[2, 2]) * 2
+        q = [(R[2, 1] - R[1, 2]) / s, 0.25 * s, (R[0, 1] + R[1, 0]) / s, (R[0, 2] + R[2, 0]) / s]
+    elif R[1, 1] > R[2, 2]:
+        s = np.sqrt(1.0 + R[1, 1] - R[0, 0] - R[2, 2]) * 2
+        q = [(R[0, 2] - R[2, 0]) / s, (R[0, 1] + R[1, 0]) / s, 0.25 * s, (R[1, 2] + R[2, 1]) / s]
+    else:
+        s = np.sqrt(1.0 + R[2, 2] - R[0, 0] - R[1, 1]) * 2
+        q = [(R[1, 0] - R[0, 1]) / s, (R[0, 2] + R[2, 0]) / s, (R[1, 2] + R[2, 1]) / s, 0.25 * s]
+    q = np.asarray(q)
+    return q / np.linalg.norm(q)
+
+
+def quat_to_rot(q):
+    w, x, y, z = q / np.linalg.norm(q)
+    return np.array([[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+                     [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+                     [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]])
+
+
+def rot_angle_deg(Ra, Rb):
+    return float(np.degrees(np.arccos(np.clip((np.trace(Ra.T @ Rb) - 1) / 2, -1, 1))))
+
+
+class HeadPoseTracker:
+    """每帧：三角化点 → 头部坐标系 → 平滑（四元数 + 中心 One-Euro）→ 相对参考的 yaw/pitch/roll。
+    无效帧（点缺失、几何不合理、单帧突跳）输出 valid=False，不更新滤波器状态。"""
+
+    def __init__(self, ref_R, min_cutoff=1.0, beta=0.5, max_jump_deg=45.0):
+        self.world_ref = ref_R
+        self.ref = ref_R
+        self.zeroed = False
+        self.f_q = OneEuro(min_cutoff, beta)
+        self.f_c = OneEuro(min_cutoff, beta)
+        self.q_prev = None
+        self.R_last, self.t_last = None, None
+        self.max_jump = max_jump_deg
+        self.n_reject = 0
+        self.last = None
+        self.offsets = dict(DEFAULT_HEAD_OFFSETS)
+        self.n_learn = {cb: 0 for cb in HEAD_COMBOS}
+
+    def _learn_offsets(self, raw):
+        """标准组合与退化组合同时可用时，在线估计这个人的退化组合偏移（EMA）"""
+        std = ("ears", "top")
+        if std not in raw:
+            return
+        Rs, cs = raw[std]
+        for cb, (Rr, cr) in raw.items():
+            if cb == std:
+                continue
+            Ro, co = Rr.T @ Rs, Rr.T @ (cs - cr)
+            n = self.n_learn[cb] = self.n_learn[cb] + 1
+            a = max(1.0 / n, 0.02)  # 前几帧接近平均，之后慢速 EMA
+            q0, q1 = rot_to_quat(self.offsets[cb][0]), rot_to_quat(Ro)
+            if q0 @ q1 < 0:
+                q1 = -q1
+            q = (1 - a) * q0 + a * q1
+            self.offsets[cb] = (quat_to_rot(q / np.linalg.norm(q)), (1 - a) * self.offsets[cb][1] + a * co)
+
+    def zero(self):
+        """把当前（平滑后）头部姿态设为 0°"""
+        if self.last and self.last["valid"]:
+            self.ref = self.last["R"]
+            self.zeroed = True
+            return True
+        return False
+
+    def reset_zero(self):
+        self.ref, self.zeroed = self.world_ref, False
+
+    def update(self, X, t):
+        out = dict(valid=False, center=np.full(3, np.nan), R=None, quat=np.full(4, np.nan),
+                   ypr=(np.nan, np.nan, np.nan), src="", flipped=False)
+        hf = head_frame(X, self.offsets) if X is not None else None
+        if hf is not None and self.R_last is not None and t - self.t_last < 0.3:
+            # 单帧突跳（多半是左右/关键点误检）：拒绝；连续多次则认为是真实运动，重置
+            if rot_angle_deg(self.R_last, hf["R"]) > self.max_jump and self.n_reject < 5:
+                self.n_reject += 1
+                hf = None
+        if hf is None:
+            self.f_q(np.full(4, np.nan), t)
+            self.f_c(np.full(3, np.nan), t)
+            self.last = out
+            return out
+        self.n_reject = 0
+        self._learn_offsets(hf["raw"])
+        q = rot_to_quat(hf["R"])
+        if self.q_prev is not None and float(q @ self.q_prev) < 0:  # q 与 −q 同一旋转，保持连续
+            q = -q
+        qs = self.f_q(q, t)
+        cs = self.f_c(hf["center"], t)
+        qs = qs / np.linalg.norm(qs)
+        self.q_prev = qs
+        Rs = quat_to_rot(qs)
+        self.R_last, self.t_last = hf["R"], t
+        out.update(valid=True, center=cs, R=Rs, quat=qs, ypr=euler_zyx(self.ref.T @ Rs),
+                   src=hf["src"], flipped=hf["flipped"])
+        self.last = out
+        return out
+
+
+HEAD_AXIS_COLORS = [(0, 0, 255), (0, 200, 0), (255, 80, 0)]  # 前=红 左=绿 上=蓝 (BGR)
+
+
+def draw_head_axes_2d(img, cam, head, length=0.12):
+    """把头部三轴投影到某路相机画面"""
+    if not head or not head["valid"]:
+        return
+    c = head["center"]
+    pts = np.vstack([c] + [c + head["R"][:, k] * length for k in range(3)])
+    Xc = (cam["R"] @ pts.T + cam["t"]).T
+    if (Xc[:, 2] <= 0.05).any():
+        return
+    proj, _ = cv2.projectPoints(pts, cv2.Rodrigues(cam["R"])[0], cam["t"], cam["K"], cam["dist"])
+    proj = proj.reshape(-1, 2)
+    if not np.isfinite(proj).all() or np.abs(proj).max() > 1e5:
+        return
+    s = max(1, img.shape[1] // 640)
+    o = tuple(int(v) for v in proj[0])
+    for k in range(3):
+        cv2.arrowedLine(img, o, tuple(int(v) for v in proj[k + 1]), HEAD_AXIS_COLORS[k], 3 * s, cv2.LINE_AA,
+                        tipLength=0.2)
+
+
 # ================================================================ 3D viewer (OpenCV)
 class Viewer3D:
     def __init__(self, size, up_axis):
@@ -840,7 +1114,7 @@ class Viewer3D:
         y = np.cross(up, x)
         return np.stack([x, y, up])  # 行向量
 
-    def render(self, X, cams, floor_z=None):
+    def render(self, X, cams, floor_z=None, head=None):
         S = self.size
         img = np.full((S, S, 3), 25, np.uint8)
         B = self._basis()
@@ -892,6 +1166,11 @@ class Viewer3D:
             for j in range(len(P)):
                 if np.isfinite(P[j]).all():
                     cv2.circle(img, proj(P[j])[:2], 4, (240, 240, 240), -1, cv2.LINE_AA)
+        if head is not None and head["valid"]:
+            o = proj(B @ head["center"])
+            for k in range(3):
+                e = proj(B @ (head["center"] + head["R"][:, k] * 0.15))
+                cv2.arrowedLine(img, o[:2], e[:2], HEAD_AXIS_COLORS[k], 2, cv2.LINE_AA, tipLength=0.2)
         cv2.putText(img, "3D (drag=rotate, wheel=zoom)", (8, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (180, 180, 180), 1)
         return img, B
 
@@ -967,6 +1246,11 @@ class Recorder:
             for n in KP_NAMES:
                 hdr += [f"{n}_X", f"{n}_Y", f"{n}_Z"]
             self.w3d.writerow(hdr)
+            self.fhead = open(self.dir / "head_pose.csv", "w", newline="", encoding="utf-8")
+            self.whead = csv.writer(self.fhead)
+            self.whead.writerow(["frame", "time_s", "valid", "ref", "cx", "cy", "cz", "yaw_deg", "pitch_deg",
+                                 "roll_deg", "qw", "qx", "qy", "qz"]
+                                + [f"R{i}{j}" for i in range(3) for j in range(3)])
             import shutil
             shutil.copy(calib_path, self.dir / "Calib.toml")
         self.videos = []
@@ -975,13 +1259,26 @@ class Recorder:
                 self.videos.append(VideoSaver(self.dir / f"cam{i + 1}.mp4", video_fps, size))
         (self.dir / "info.txt").write_text(
             f"start = {time.strftime('%Y-%m-%d %H:%M:%S')}\ncameras = {cam_names}\nkeypoints = HALPE_26\n"
-            "2D: 像素坐标, 置信度<阈值的点仍写出, 未检测到人则为空\n3D: 米, 坐标系同 Calib.toml\n", encoding="utf-8")
+            "2D: 像素坐标, 置信度<阈值的点仍写出, 未检测到人则为空\n3D: 米, 坐标系同 Calib.toml\n"
+            "head_pose.csv: 头部中心(双耳中点, m, 世界系); yaw/pitch/roll(度, 相对参考: cam1=正对 cam1, zeroed=按 z 置零时的姿态;\n"
+            "  yaw+ 向左转, pitch+ 抬头, roll+ 向右肩歪); 四元数 wxyz 与 R00..R22 = 头部相对世界系的旋转, 列 = [前 左 上]; valid=0 时为空\n",
+            encoding="utf-8")
         self.rows, self.t0, self.n = [], None, 0
 
-    def add(self, t, res, X, frames=None):
+    def add(self, t, res, X, frames=None, head=None, head_zeroed=False):
         if self.t0 is None:
             self.t0 = t
         tt = round(t - self.t0, 4)
+        if self.has3d:
+            r = lambda v, k=5: "" if not np.isfinite(v) else round(float(v), k)
+            if head is not None and head["valid"]:
+                c, q, ypr = head["center"], head["quat"], head["ypr"]
+                Rm = head["R"].ravel()
+            else:
+                c, q, ypr, Rm = [np.nan] * 3, [np.nan] * 4, [np.nan] * 3, [np.nan] * 9
+            self.whead.writerow([self.n, tt, int(bool(head and head["valid"])), "zeroed" if head_zeroed else "cam1"]
+                                + [r(v) for v in c] + [r(v, 2) for v in ypr] + [r(v, 6) for v in q]
+                                + [r(v, 6) for v in Rm])
         for (kp, sc), w in zip(res, self.w2d):
             if kp is None:
                 w.writerow([self.n, tt] + [""] * (3 * len(KP_NAMES)))
@@ -1005,6 +1302,7 @@ class Recorder:
         dropped = sum(v.dropped for v in self.videos)
         if self.has3d:
             self.f3d.close()
+            self.fhead.close()
             if len(self.rows) > 1:
                 ts = np.array([r[0] for r in self.rows])
                 rate = (len(ts) - 1) / max(ts[-1] - ts[0], 1e-6)
@@ -1028,6 +1326,14 @@ class Recorder:
 BTN = dict(w=170, h=46, margin=12)
 
 
+def put_text_outlined(img, text, org, scale, color):
+    """黑边文字。不用“粗黑字 + 细彩字”叠加：OpenCV 5 的字宽随线宽变化，两层会错位重影"""
+    x, y = org
+    for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, 1), (-1, 1), (1, -1)):
+        cv2.putText(img, text, (x + dx, y + dy), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 1, cv2.LINE_AA)
+    cv2.putText(img, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, 1, cv2.LINE_AA)
+
+
 def button_rect(canvas_w, panel):
     x1 = canvas_w - panel - BTN["margin"]
     return (x1 - BTN["w"], BTN["margin"], x1, BTN["margin"] + BTN["h"])
@@ -1042,10 +1348,7 @@ def draw_button(canvas, rect, recording, n, secs):
     cv2.circle(canvas, (x0 + 22, (y0 + y1) // 2), 9, (255, 255, 255), -1 if not recording else 2)
     cv2.putText(canvas, label, (x0 + 40, y1 - 14), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2, cv2.LINE_AA)
     if recording:
-        cv2.putText(canvas, f"REC {secs:5.1f}s  {n} frames", (x0 - 10, y1 + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                    (0, 0, 0), 4, cv2.LINE_AA)
-        cv2.putText(canvas, f"REC {secs:5.1f}s  {n} frames", (x0 - 10, y1 + 24), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                    (60, 60, 255), 1, cv2.LINE_AA)
+        put_text_outlined(canvas, f"REC {secs:5.1f}s  {n} frames", (x0 - 10, y1 + 24), 0.6, (60, 60, 255))
 
 
 # ================================================================ run
@@ -1072,6 +1375,10 @@ def cmd_run(args):
     else:
         print("未提供标定文件：只做 2D 骨架。先运行 intrinsic + extrinsic 得到 3D。")
         up = np.array([0, 0, 1.0])
+    head_tr = None
+    if cams is not None:
+        # 参考姿态：正对 cam1（cam1 光轴 = R 第三行）、头正直；按 z 改为当前姿态
+        head_tr = HeadPoseTracker(world_head_ref(up, cams[0]["R"][2]), args.head_min_cutoff, args.head_beta)
 
     print(f"加载模型（{args.mode}, device={args.device}）...")
     workers = [PoseWorker(i, args.mode, args.device, args.model_dir, args.det_every) for i in range(len(srcs))]
@@ -1080,7 +1387,7 @@ def cmd_run(args):
 
     viewer = Viewer3D(args.panel, up)
     filt = OneEuro(args.min_cutoff, args.beta)
-    win = "stereo mocap  (START/STOP button or r = record, space=pause, q=quit)"
+    win = "stereo mocap  (START/STOP or r = record, z = zero head, space=pause, q=quit)"
     ui = dict(toggle=False, rect=(0, 0, 0, 0))
 
     def on_mouse(ev, x, y, flags, offset_x):
@@ -1108,7 +1415,7 @@ def cmd_run(args):
         cv2.namedWindow(win, cv2.WINDOW_NORMAL)
     recorder = None
     writer = None
-    stats = dict(n=0, fps=[], lat=[], reproj=[], valid=[], sync=[])
+    stats = dict(n=0, fps=[], lat=[], reproj=[], valid=[], sync=[], head_valid=[])
     t_start = time.perf_counter()
     last_print = t_start
     frame_i = 0
@@ -1132,19 +1439,26 @@ def cmd_run(args):
                     hist_t.pop(0)
                 fps = (len(hist_t) - 1) / (hist_t[-1] - hist_t[0]) if len(hist_t) > 2 else 0
                 X = None
+                head = None
                 info_txt = []
+                t_now = now if src.live else frame_i / max(info[0][2] / args.video_step, 1)
                 if cams is not None and all(kp is not None for kp, _ in res):
                     Xraw, ok, err = triangulate(cams, [kp for kp, _ in res], [sc for _, sc in res], args.thr)
                     bad = ok & (err > args.max_reproj)
                     Xraw[bad] = np.nan
-                    X = filt(Xraw, now if src.live else frame_i / max(info[0][2] / args.video_step, 1))
+                    X = filt(Xraw, t_now)
+                    head = head_tr.update(Xraw, t_now)  # 头部用未平滑的点，平滑在旋转上做
+                elif head_tr is not None:
+                    head = head_tr.update(None, t_now)
+                if head is not None:
+                    stats["head_valid"].append(head["valid"])
                     good = ok & ~bad
                     stats["valid"].append(good.sum())
                     if good.any():
                         stats["reproj"].append(float(np.median(err[good])))
                 if recorder:
-                    recorder.add(now if src.live else frame_i / max(info[0][2] / args.video_step, 1),
-                                 res, X, frames if args.record_video else None)
+                    recorder.add(t_now, res, X, frames if args.record_video else None, head=head,
+                                 head_zeroed=head_tr.zeroed if head_tr else False)
                 stats["n"] += 1
                 stats["fps"].append(fps)
                 stats["lat"].append(lat)
@@ -1154,12 +1468,14 @@ def cmd_run(args):
 
                 # ---------------- display
                 views = []
-                for f, (kp, sc) in zip(frames, res):
+                for ci, (f, (kp, sc)) in enumerate(zip(frames, res)):
                     v = f.copy()
                     draw_2d(v, kp, sc if sc is not None else None, args.thr)
+                    if head is not None and cams is not None:
+                        draw_head_axes_2d(v, cams[ci], head)
                     s = disp_h / v.shape[0]
                     views.append(cv2.resize(v, (int(v.shape[1] * s), disp_h)))
-                panel3d, _ = viewer.render(X, cams)
+                panel3d, _ = viewer.render(X, cams, head=head)
                 canvas = np.hstack(views + [panel3d])
                 y = 26
                 txt = [f"FPS {fps:5.1f}   latency {lat:5.0f} ms   det {workers[0].t_det * 1000:.0f}ms pose {workers[0].t_pose * 1000:.0f}ms"]
@@ -1170,9 +1486,17 @@ def cmd_run(args):
                     ang = joint_angles(X)
                     fmt = lambda v: f"{v:5.0f}" if np.isfinite(v) else "   --"
                     txt += ["  ".join(f"{k} {fmt(v)}" for k, v in list(ang.items())[i:i + 4]) for i in (0, 4)]
+                if head is not None:
+                    ref_s = "zeroed" if head_tr.zeroed else "vs cam1"
+                    if head["valid"]:
+                        yw, pt, rl = head["ypr"]
+                        c = head["center"]
+                        txt.append(f"HEAD ({ref_s})  yaw {yw:+6.1f}  pitch {pt:+6.1f}  roll {rl:+6.1f}   "
+                                   f"pos {c[0]:+.2f} {c[1]:+.2f} {c[2]:+.2f} m   [z=zero, x=unzero]")
+                    else:
+                        txt.append(f"HEAD ({ref_s})  -- invalid (head points missing) --   [z=zero, x=unzero]")
                 for t_ in txt:
-                    cv2.putText(canvas, t_, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
-                    cv2.putText(canvas, t_, (10, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 255), 1, cv2.LINE_AA)
+                    put_text_outlined(canvas, t_, (10, y), 0.6, (0, 255, 255))
                     y += 24
                 ui["rect"] = button_rect(canvas.shape[1], args.panel)
                 draw_button(canvas, ui["rect"], recorder is not None, recorder.n if recorder else 0,
@@ -1193,6 +1517,11 @@ def cmd_run(args):
                     break
                 if key == ord(" "):
                     paused = not paused
+                if key == ord("z") and head_tr is not None:
+                    print("头部姿态置零" if head_tr.zero() else "头部姿态无效，无法置零", flush=True)
+                if key == ord("x") and head_tr is not None:
+                    head_tr.reset_zero()
+                    print("头部姿态参考恢复为“正对 cam1”", flush=True)
                 if key == ord("r") or ui["toggle"]:
                     ui["toggle"] = False
                     toggle_record()
@@ -1224,6 +1553,8 @@ def cmd_run(args):
         print(f"3D 有效关节平均 {np.mean(stats['valid']):.1f}/26  重投影误差中位数 {np.median(stats['reproj']):.1f}px")
     if stats["sync"]:
         print(f"两路相机抓帧时间差中位数 {np.median(stats['sync']):.1f} ms")
+    if stats["head_valid"]:
+        print(f"头部姿态有效帧 {np.mean(stats['head_valid']) * 100:.0f}%")
 
 
 # ================================================================ main
@@ -1281,6 +1612,8 @@ def main():
     p.add_argument("--min-cutoff", type=float, default=1.5)
     p.add_argument("--beta", type=float, default=0.3)
     p.add_argument("--up", default="auto", choices=["auto", "x", "y", "-y", "z"])
+    p.add_argument("--head-min-cutoff", type=float, default=1.0, help="头部姿态 One-Euro：越小越平滑")
+    p.add_argument("--head-beta", type=float, default=0.5, help="头部姿态 One-Euro：越大转头跟得越快")
     p.add_argument("--panel", type=int, default=540, help="显示高度/3D 面板大小")
     p.add_argument("--out-dir", default=str(HERE / "recordings"))
     p.add_argument("--video-step", type=int, default=1, help="视频输入时每次跳几帧（测试用）")

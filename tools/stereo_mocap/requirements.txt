@@ -1,0 +1,15 @@
+# 安装: venv\Scripts\python.exe -m pip install --no-deps -r requirements.txt
+# 必须 --no-deps：rtmlib 声明依赖 opencv-python，会与 opencv-contrib-python 冲突（同一个 cv2 目录）
+colorama==0.4.6
+flatbuffers==26.12.11
+mpmath==1.3.0
+numpy==2.5.5
+onnxruntime-directml==1.24.4
+opencv-contrib-python==5.1.0.95
+packaging==26.4
+protobuf==7.37.0
+rtmlib==0.0.16
+scipy==1.18.1
+sympy==1.14.0
+toml==0.10.2
+tqdm==4.70.2

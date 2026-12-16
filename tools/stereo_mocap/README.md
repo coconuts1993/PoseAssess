@@ -1,7 +1,11 @@
 # 双目 webcam 实时动作捕捉
 
 两个 webcam → 每路 RTMPose 2D 骨架（HALPE-26）→ 双目 DLT 三角化 3D → One-Euro 平滑 → 膝/髋/肘/踝关节角。
-用的是 `E:\PoseAssess_Portable` 便携包里的 Python 和 RTMPose 模型，不需要另装东西。
+另外输出**头部 3D 姿态**（yaw/pitch/roll + 头部中心位置），见下文“头部姿态”。
+
+环境：`venv\`（Python 3.12，opencv-contrib-python、numpy、rtmlib、onnxruntime-directml、toml、scipy）；
+模型放在 `models\`（4 个 onnx，没有该文件夹时退回 `E:\PoseAssess_Portable` 便携包里的模型）。
+bat 都用 `%~dp0venv\Scripts\python.exe`。
 
 ## 标定板（A4 打印，选 100% / 实际大小）
 
@@ -35,7 +39,9 @@ ChArUco 带 ArUco 码，有方向、被遮挡或只拍到一部分也能识别�
      - `cam1_2d.csv`、`cam2_2d.csv`：每路 2D 关键点（像素 x、y、置信度，HALPE-26 共 26 点）
      - `points3d.csv`、`points3d.trc`：3D 关键点（米，平滑后，坐标系同 Calib.toml；TRC 为 OpenSim/Pose2Sim 常用格式）
      - `cam1.mp4`、`cam2.mp4`：原始画面，方便以后离线重算（不需要时加 `--no-record-video`）
+     - `head_pose.csv`：头部姿态（见下）
      - `Calib.toml` 副本和 `info.txt`（开始/结束时间、帧数）
+   - `z` 把当前头部姿态设为 0°（之后的 yaw/pitch/roll 相对它），`x` 取消置零（恢复为“正对 cam1”）
    - `空格` 暂停，`q` 退出；退出时打印平均 FPS、延迟、重投影误差、两路抓帧时间差
    - 加 `--record` 则启动后直接开始录制
 
@@ -66,7 +72,28 @@ python stereo_mocap.py run --cams 0 1 2
 | `--min-cutoff/--beta` | 1.5 / 0.3 | One-Euro 平滑：cutoff 越小越平滑、beta 越大跟手越快 |
 | `--calib-cams` | 全部 | 用标定文件里的哪两个相机，如 `cam_1 cam_2` |
 | `--cams a.mp4 b.mp4` | | 也可以喂两个视频测试 |
-| `--device` | cpu | 装了 `onnxruntime-directml` 后可用 `dml` 走显卡 |
+| `--device` | cpu | `dml` 走显卡（DirectML，需 `onnxruntime-directml`）；`5_run_live.bat` 已默认 `dml` |
+| `--head-min-cutoff/--head-beta` | 1.0 / 0.5 | 头部姿态平滑（四元数 One-Euro） |
+
+## 头部姿态
+
+用三角化后的 HALPE-26 头部点（0 鼻、1/2 左右眼、3/4 左右耳、17 头顶、18 颈）：
+
+- 左右轴 = 右耳 − 左耳；上轴 = 头顶 − 双耳中点；前 = 上 × 右，用“鼻 − 双耳中点”检查方向
+  （不一致说明左右标签反了，整体翻转；翻转后仍不一致判为无效）；再正交化。中心 = 双耳中点。
+- 缺点时退化：耳朵缺 → 用双眼；头顶缺 → 用 双耳中点 − 颈。退化组合与标准定义差一个固定旋转
+  （例如用双眼时上轴向后倾约 30°），程序对每种组合存一个偏移：默认值来自平均头部模型，
+  只要标准组合与退化组合同一帧都可用就在线学习这个人的真实偏移，所以切换时角度不会跳。
+- 角度（度）：`yaw` 绕头的上轴，+ = 向左转头；`pitch` + = 抬头；`roll` 绕前轴，+ = 头向右肩歪（ZYX 分解）。
+  参考姿态默认是“正对 cam1、头正直”（世界上方向同 3D 视图）；按 `z` 后相对按下那一刻的头部姿态，
+  角度在**参考头部坐标系**下表示。
+- 平滑：对旋转四元数和中心做 One-Euro；点缺失、耳距/眼距不合理、单帧突跳 > 45° 时 `valid=0`、角度留空，不跳。
+- 界面：3D 视图和两路 2D 画面上画头部三轴（红 = 前、绿 = 左、蓝 = 上），左上角显示 yaw/pitch/roll 和位置。
+- `head_pose.csv` 列：`frame, time_s, valid, ref(cam1/zeroed), cx, cy, cz（m，世界系）, yaw_deg, pitch_deg, roll_deg,
+  qw, qx, qy, qz, R00..R22`（四元数和旋转矩阵 = 头部相对世界系的姿态，列为 [前 左 上]，与参考无关）。
+- 没有标定文件时只有 2D，没有头部姿态。
+- 合成数据自测：`venv\Scripts\python.exe test_head_pose.py`（已知旋转、双目投影+噪声+三角化、置零、退化、左右互换、突跳等）。
+  2.5 m 处 0.5 px 噪声时角度误差中位数约 2°（头只有 15 cm 宽）；真实 2D 关键点噪声更大，靠平滑压抖动。
 
 ## 已做的验证（2026-12-16）
 
@@ -82,3 +109,13 @@ python stereo_mocap.py run --cams 0 1 2
 - 用视频测时 FPS 只有 10–15，瓶颈是解码 1080p/240fps 的 GoPro 视频，不是模型；实时 webcam 预计可接近 30 fps
 
 注意：两个普通 webcam 没有硬件同步，程序取两路的最新帧，退出时会报告两路时间差（一般 < 1 帧）。快速动作时这会带来一点 3D 误差。
+
+### COCONUTS 笔记本实测（2026-12-16，两个 USB webcam：HD webcam CMS-V43BK = 索引 0，Logi C270 = 索引 1）
+
+- 两路同时 1280x720 MJPG：各约 24–25 fps（室内光线下），两路抓帧时间差中位数 11–21 ms。
+  OpenCV 5 的 DSHOW 打开后再 `set(FOURCC)` 不生效（停在 YUY2，720p 只有 7–12 fps），已改为打开时传参数。
+- RTMPose 推理（RTX 3070 Ti Laptop，DirectML）：lightweight 检测 5 ms + 姿态 4 ms；balanced 14 ms + 5 ms。
+  CPU（onnxruntime）：lightweight 检测约 200 ms（!）+ 姿态 18 ms，只有 ~8 fps，所以用 `--device dml`。
+- 实时 2D（无标定）：lightweight / balanced 都约 23 fps（被相机帧率限制），延迟中位数 26–33 ms。
+- DirectML 下两路 PoseWorker 同时推理会卡死/崩溃，已改为全局锁串行（串行后仍 ~100 对帧/s）。
+
