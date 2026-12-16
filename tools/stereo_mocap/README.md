@@ -13,6 +13,7 @@ bat 都用 `%~dp0venv\Scripts\python.exe`。
 |---|---|---|
 | `charuco_7x5_35mm_4X4_50_A4.pdf` | **内参**（2、3 步） | ChArUco 7x5 格，格子 35 mm，24 个角点 |
 | `charuco_4x3_55mm_4X4_50_A4.pdf` | **外参**（4 步） | ChArUco 4x3 格，格子 55 mm，6 个角点，远处也看得清 |
+| （自行放大打印）4x3、格子 90 mm | 外参，相机离得远时：`4b_extrinsic_big.bat`（`--square 0.09`） | A3 或 4 张 A4 拼接，布局同上；量实际格子边长 |
 
 ChArUco 带 ArUco 码，有方向、被遮挡或只拍到一部分也能识别。打印后量一下底部 100 mm 刻度线；
 不准就量格子实际边长，把 bat 里的 `--square`（单位米）改成实测值。纸要平贴在硬板上。
@@ -91,6 +92,9 @@ python stereo_mocap.py run --cams 0 1 2
 - 界面：3D 视图和两路 2D 画面上画头部三轴（红 = 前、绿 = 左、蓝 = 上），左上角显示 yaw/pitch/roll 和位置。
 - `head_pose.csv` 列：`frame, time_s, valid, ref(cam1/zeroed), cx, cy, cz（m，世界系）, yaw_deg, pitch_deg, roll_deg,
   qw, qx, qy, qz, R00..R22`（四元数和旋转矩阵 = 头部相对世界系的姿态，列为 [前 左 上]，与参考无关）。
+- 3D 头像：3D 视图里画一个跟随头部姿态转动的头模型（脸、眼、红鼻子、嘴、耳、头发），右上角小面板用固定视角
+  只按 yaw/pitch/roll 显示（面对面看，人向左转 = 头像鼻子转向屏幕右边）。姿态无效时变灰并停在最后姿态。
+  `h` 开关头模型，`m` 在两路 2D 画面上叠加头模型线框。效果图：`python preview_head_avatar.py` → `head_avatar_preview.png`。
 - 没有标定文件时只有 2D，没有头部姿态。
 - 合成数据自测：`venv\Scripts\python.exe test_head_pose.py`（已知旋转、双目投影+噪声+三角化、置零、退化、左右互换、突跳等）。
   2.5 m 处 0.5 px 噪声时角度误差中位数约 2°（头只有 15 cm 宽）；真实 2D 关键点噪声更大，靠平滑压抖动。
@@ -118,4 +122,9 @@ python stereo_mocap.py run --cams 0 1 2
   CPU（onnxruntime）：lightweight 检测约 200 ms（!）+ 姿态 18 ms，只有 ~8 fps，所以用 `--device dml`。
 - 实时 2D（无标定）：lightweight / balanced 都约 23 fps（被相机帧率限制），延迟中位数 26–33 ms。
 - DirectML 下两路 PoseWorker 同时推理会卡死/崩溃，已改为全局锁串行（串行后仍 ~100 对帧/s）。
+- 内参：自动跳过角点太少/共线的图（之前会让标定崩溃），固定 fx=fy，交叉验证在 k4/k5 畸变模型间选择；
+  换一部分图焦距变化 > 3% 时提示“建议重拍”。cam1（广角）用 k5：RMS 0.45 px，fx 574。
+- ChArUco 检测：默认参数检不全时，依次用亚像素+找回漏检码、激进阈值参数、2x 上采样再检。
+  合成测试（`python test_board_detect.py`）：检出率 ≥80% 的最小格宽从 40 px 降到 20 px，即同一块板可识别距离约翻倍
+  （55 mm 格：广角 cam1 约 0.8→1.6 m，C270 约 2→4 m；90 mm 格：1.3→2.6 m / 3.3→6.5 m），角点误差仍 < 0.5 px。
 

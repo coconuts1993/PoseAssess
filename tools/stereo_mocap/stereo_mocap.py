@@ -240,6 +240,14 @@ def load_calib(path, cam_keys=None):
     return cams
 
 
+def _dist_out(dist):
+    """k4 模型（k3=0）只写 4 个系数（Pose2Sim 兼容）；k5 / rational 写全部系数（本程序可读，Pose2Sim 只认前 4 个）"""
+    d = np.ravel(dist).astype(float)
+    if len(d) > 4 and np.allclose(d[4:], 0):
+        d = d[:4]
+    return d
+
+
 def save_calib(path, cams, meta=None):
     lines = []
     for i, c in enumerate(cams):
@@ -247,7 +255,7 @@ def save_calib(path, cams, meta=None):
         lines += [f"[cam_{i + 1}]", f'name = "{c.get("name", i + 1)}"',
                   f"size = [ {float(c['size'][0])}, {float(c['size'][1])},]",
                   "matrix = [ " + ", ".join("[ " + ", ".join(repr(float(v)) for v in row) + ",]" for row in c["K"]) + ",]",
-                  "distortions = [ " + ", ".join(repr(float(v)) for v in np.ravel(c["dist"])[:4]) + ",]",
+                  "distortions = [ " + ", ".join(repr(float(v)) for v in _dist_out(c["dist"])) + ",]",
                   "rotation = [ " + ", ".join(repr(float(v)) for v in rvec) + ",]",
                   "translation = [ " + ", ".join(repr(float(v)) for v in np.ravel(c["t"])) + ",]",
                   "fisheye = false", ""]
@@ -291,8 +299,9 @@ class Det:
 class Board:
     """标定板。--board 9x6 = 普通棋盘(内角点)；--board charuco:4x3 = ChArUco(方格数 列x行，带方向)"""
 
-    def __init__(self, args):
+    def __init__(self, args, enhanced=True):
         spec = args.board.lower()
+        self.enhanced = enhanced
         self.charuco = spec.startswith("charuco")
         cols, rows = map(int, spec.split(":")[-1].split("x"))
         if self.charuco:
@@ -300,7 +309,29 @@ class Board:
             dic = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, dname))
             marker = args.marker or args.square * 0.75
             self.board = cv2.aruco.CharucoBoard((cols, rows), args.square, marker, dic)
-            self.detector = cv2.aruco.CharucoDetector(self.board)
+            # 检测器列表，按顺序尝试（见 detect()）：
+            #   1) 默认参数 + 亚像素 + 二次找回漏检码（近处、正常情况）
+            #   2) 激进参数：更多自适应阈值窗口、允许很小的码、更细的码内采样（远处小板子）
+            # 激进参数单独用会多出假码，导致整板被拒（实测 7x5 板近处全部检不出），所以只作兜底。
+            self.detectors = [cv2.aruco.CharucoDetector(self.board)]
+            if enhanced:
+                cp = cv2.aruco.CharucoParameters()
+                cp.tryRefineMarkers = True
+                dp1 = cv2.aruco.DetectorParameters()
+                dp1.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+                dp1.minMarkerPerimeterRate = 0.01
+                dp2 = cv2.aruco.DetectorParameters()
+                dp2.adaptiveThreshWinSizeMin, dp2.adaptiveThreshWinSizeMax, dp2.adaptiveThreshWinSizeStep = 3, 53, 4
+                dp2.minMarkerPerimeterRate = 0.01
+                dp2.perspectiveRemovePixelPerCell = 8
+                dp2.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+                cp2 = cv2.aruco.CharucoParameters()
+                cp2.tryRefineMarkers = True
+                cp2.minMarkers = 1  # 只挨着一个码的角点也插值（远处常只检出部分码）
+                self.detectors = [cv2.aruco.CharucoDetector(self.board, cp, dp1),
+                                  cv2.aruco.CharucoDetector(self.board, cp2, dp2)]
+            self.detector = self.detectors[0]
+            self.n_corners = (cols - 1) * (rows - 1)
             self.obj = np.asarray(self.board.getChessboardCorners(), np.float32).reshape(-1, 3)
             self.min_corners = 4
             self.desc = f"ChArUco {cols}x{rows} 格（{len(self.obj)} 个角点），格子 {args.square} m，{dname}"
@@ -314,8 +345,22 @@ class Board:
     def detect(self, f):
         g = cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) if f.ndim == 3 else f
         if self.charuco:
-            cc, ci, _, _ = self.detector.detectBoard(g)
-            if ci is None or len(ci) < self.min_corners:
+            cc, ci, n = None, None, 0
+            up = None
+            # 依次：原图×各检测器，再 2x 上采样×各检测器（远处小板子）；找全角点就停，否则取角点最多的
+            for scale in ((1, 2) if self.enhanced else (1,)):
+                for det in self.detectors:
+                    if scale == 2 and up is None:
+                        up = cv2.resize(g, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+                    c2, i2, _, _ = det.detectBoard(g if scale == 1 else up)
+                    if i2 is not None and len(i2) > n:
+                        cc = c2 if scale == 1 else (c2 + 0.5) / 2.0 - 0.5  # resize 的像素中心约定
+                        ci, n = i2, len(i2)
+                    if n >= self.n_corners:
+                        break
+                if n >= self.n_corners:
+                    break
+            if n < self.min_corners:
                 return None
             return Det(cc, ci)
         s = min(1.0, 640 / g.shape[1])
@@ -368,7 +413,7 @@ def save_intrinsic(path, name, Kmat, dist, size, err, n):
     Path(path).write_text(
         f'name = "{name}"\nsize = [ {size[0]}, {size[1]},]\n'
         "matrix = [ " + ", ".join("[ " + ", ".join(repr(float(v)) for v in row) + ",]" for row in Kmat) + ",]\n"
-        "distortions = [ " + ", ".join(repr(float(v)) for v in np.ravel(dist)[:4]) + ",]\n"
+        "distortions = [ " + ", ".join(repr(float(v)) for v in _dist_out(dist)) + ",]\n"
         f"rms_px = {float(err)}\nn_views = {n}\ncreated = \"{time.strftime('%Y-%m-%d %H:%M:%S')}\"\n",
         encoding="utf-8")
 
@@ -406,6 +451,8 @@ def cmd_intrinsic(args):
         c = board.detect(f)
         key = cv2.waitKey(1) & 0xFF if not args.no_show else 0
         now = time.time()
+        if c is not None and not good_intrinsic_view(board, c):
+            c = None  # 角点太少或几乎共线：标定会崩溃或不稳定，不采
         if c is not None:
             k = board_pose_key(c, w, h)
             novel = not keys or min(np.linalg.norm(k - kk) for kk in keys) > args.novelty
@@ -418,9 +465,12 @@ def cmd_intrinsic(args):
                 print(f"  采集 {len(views)}/{args.n} -> {fn.name}")
         # 每 10 张做一次快速标定，实时显示误差
         if len(views) >= 8 and len(views) % 5 == 0 and (result is None or result[0] != len(views)):
-            e, Km, dm, _, _ = cv2.calibrateCamera([board.objp(d) for d in views], [d.pts for d in views],
-                                                  (w, h), None, None)
-            result = (len(views), e, Km, dm)
+            try:
+                e, Km, dm, _, _ = cv2.calibrateCamera([board.objp(d) for d in views], [d.pts for d in views],
+                                                      (w, h), None, None)
+                result = (len(views), e, Km, dm)
+            except cv2.error:
+                result = None  # 预览算不出不影响采集
         if not args.no_show:
             s = 960 / w
             v = cv2.resize(f, None, fx=s, fy=s)
@@ -464,24 +514,85 @@ def intrinsic_from_images(args, board):
     finish_intrinsic(args, name, views, board, *size)
 
 
-def finish_intrinsic(args, name, views, board, w, h):
-    if len(views) < 8:
-        print("采集太少（<8 张），无法标定")
-        return
-    e, Km, dm, rv, tv = cv2.calibrateCamera([board.objp(d) for d in views], [d.pts for d in views], (w, h),
-                                            None, None, flags=cv2.CALIB_FIX_K3)
-    # 剔除误差最大的 10% 再算一次
+def good_intrinsic_view(board, det):
+    """内参用的视图：角点够多且不共线（ChArUco 只识别到一两排角点时单应性初始化会失败）"""
+    n_total = len(board.obj)
+    if len(det.ids) < min(8, n_total):
+        return False
+    o = board.objp(det)[:, :2]
+    sv = np.linalg.svd(o - o.mean(0), compute_uv=False)
+    return sv[1] > 0.15 * sv[0]
+
+
+# webcam 像素是方的：固定 fx=fy，少一个自由度，视图不理想时稳定得多（实测 COCONUTS 的广角相机不固定时 fx 在 600–2100 间乱跳）
+DIST_MODELS = {"k4": cv2.CALIB_FIX_K3 | cv2.CALIB_FIX_ASPECT_RATIO,
+               "k5": cv2.CALIB_FIX_ASPECT_RATIO,
+               "rational": cv2.CALIB_RATIONAL_MODEL | cv2.CALIB_ZERO_TANGENT_DIST | cv2.CALIB_FIX_ASPECT_RATIO}
+
+
+def _calib_trimmed(board, views, w, h, flags):
+    """标定 → 剔除误差最大的 10% → 再标定"""
+    O = [board.objp(d) for d in views]
+    P = [d.pts for d in views]
+    e, Km, dm, rv, tv = cv2.calibrateCamera(O, P, (w, h), None, None, flags=flags)
     per = []
     for i, (r_, t_) in enumerate(zip(rv, tv)):
-        p, _ = cv2.projectPoints(board.objp(views[i]), r_, t_, Km, dm)
-        per.append(np.sqrt(np.mean(np.sum((p.reshape(-1, 2) - views[i].pts.reshape(-1, 2)) ** 2, 1))))
-    keep = np.argsort(per)[: max(8, int(len(views) * 0.9))]
-    views = [views[i] for i in sorted(keep)]
-    e, Km, dm, _, _ = cv2.calibrateCamera([board.objp(d) for d in views], [d.pts for d in views], (w, h),
-                                          None, None, flags=cv2.CALIB_FIX_K3)
+        p, _ = cv2.projectPoints(O[i], r_, t_, Km, dm)
+        per.append(np.sqrt(np.mean(np.sum((p.reshape(-1, 2) - P[i].reshape(-1, 2)) ** 2, 1))))
+    keep = sorted(np.argsort(per)[: max(8, int(len(views) * 0.9))])
+    e, Km, dm, _, _ = cv2.calibrateCamera([O[i] for i in keep], [P[i] for i in keep], (w, h), None, None,
+                                          flags=flags)
+    return e, Km, dm, len(keep)
+
+
+def _cv_error(board, views, w, h, flags, k=5):
+    """k 折交叉验证：用其余视图标定，在留出视图上 solvePnP 后的重投影误差均值（看泛化，防过拟合）"""
+    idx = np.arange(len(views))
+    errs, fxs = [], []
+    for s_ in range(k):
+        test = idx[s_::k]
+        train = np.setdiff1d(idx, test)
+        try:
+            _, Km, dm, _, _ = cv2.calibrateCamera([board.objp(views[i]) for i in train],
+                                                  [views[i].pts for i in train], (w, h), None, None, flags=flags)
+        except cv2.error:
+            return np.inf, np.inf
+        fxs.append(Km[0, 0])
+        for i in test:
+            o, p = board.objp(views[i]), views[i].pts
+            ok, rv, tv = cv2.solvePnP(o, p, Km, dm)
+            q, _ = cv2.projectPoints(o, rv, tv, Km, dm)
+            errs.append(np.sqrt(np.mean(np.sum((q.reshape(-1, 2) - p.reshape(-1, 2)) ** 2, 1))))
+    return float(np.mean(errs)), float(np.std(fxs) / np.mean(fxs))  # 误差, 各折 fx 的相对离散度
+
+
+def finish_intrinsic(args, name, views, board, w, h):
+    n0 = len(views)
+    views = [v for v in views if good_intrinsic_view(board, v)]
+    if len(views) < n0:
+        print(f"  去掉 {n0 - len(views)} 张角点太少/共线的图")
+    if len(views) < 8:
+        print("可用图太少（<8 张），无法标定")
+        return
+    model = getattr(args, "dist_model", "auto")
+    cands = ("k4", "k5") if model == "auto" else (model,)
+    cv = {m: _cv_error(board, views, w, h, DIST_MODELS[m]) for m in cands}
+    if model == "auto":
+        # 普通镜头 k4 足够；广角镜头加 k3（k5）交叉验证误差明显更小时才用（防过拟合）。
+        # rational 在视图不够好时系数会发散（实测出现 k1=1e5），只在手动 --dist-model rational 时用
+        model = "k5" if cv["k5"][0] < 0.85 * cv["k4"][0] else "k4"
+    print("  交叉验证（留出视图重投影误差 / 各折 fx 离散度）: "
+          + "  ".join(f"{m} {v[0]:.3f}px / {v[1] * 100:.1f}%" for m, v in cv.items()) + f"  → 用 {model}")
+    e, Km, dm, n = _calib_trimmed(board, views, w, h, DIST_MODELS[model])
+    spread = cv[model][1]
+    if spread > 0.03:
+        print(f"  [警告] 换一部分图焦距就变化 {spread * 100:.0f}%：图的多样性不够，结果不可靠，建议重拍"
+              "（整块板子入画、近一些让板子占画面 1/4 以上、多倾斜 30–45°、覆盖四角和边缘）")
     out = intrinsics_path(args, name)
-    save_intrinsic(out, name, Km, dm, (w, h), e, len(views))
-    print(f"内参 RMS {e:.3f}px（<0.5 很好，>1 建议重做）  fx={Km[0, 0]:.1f} fy={Km[1, 1]:.1f} "
+    save_intrinsic(out, name, Km, dm, (w, h), e, n)
+    with open(out, "a", encoding="utf-8") as f:
+        f.write(f'dist_model = "{model}"\ncv_err_px = {cv[model][0]:.4f}\nfx_spread = {spread:.4f}\n')
+    print(f"内参 RMS {e:.3f}px（<0.5 很好，>1 建议重做）  模型 {model}  fx={Km[0, 0]:.1f} fy={Km[1, 1]:.1f} "
           f"cx={Km[0, 2]:.1f} cy={Km[1, 2]:.1f}\n已保存 {out}")
 
 
@@ -497,6 +608,18 @@ def cmd_extrinsic(args):
         if not p.exists():
             raise SystemExit(f"缺少 {p}，请先运行: intrinsic --cam <索引> --name {n}")
         intr.append(load_intrinsic(p))
+    if args.from_images:
+        samples, info = extrinsic_samples_from_images(args.from_images, board, names)
+        for i, (w, h, _) in enumerate(info):
+            intr[i] = scale_intrinsics(intr[i], w, h)
+        return solve_extrinsic(args, board, names, intr, info, samples)
+    # 每个样本的原始画面都存下来：内参更新后可以用 --from-images 重算外参，不用重拍
+    img_dir = Path(args.intri_dir) / "images" / ("extrinsic_" + "_".join(names))
+    if img_dir.exists() and any(img_dir.iterdir()):
+        old = img_dir.with_name(f"{img_dir.name}_{time.strftime('%Y%m%d_%H%M%S')}")
+        img_dir.rename(old)
+        print(f"  旧的外参图已移到 {old}")
+    img_dir.mkdir(parents=True, exist_ok=True)
     src = FrameSource(srcs, args.width, args.height, args.fps, args.backend)
     info = src.info()
     for i, (w, h, _) in enumerate(info):
@@ -520,6 +643,8 @@ def cmd_extrinsic(args):
             novel = last_key is None or np.linalg.norm(k - last_key) > args.novelty
             if key == ord(" ") or (novel and now - last_t > args.interval):
                 samples.append(dets)
+                for i_, f_ in enumerate(frames):
+                    cv2.imwrite(str(img_dir / f"{len(samples):03d}_{names[i_]}.png"), f_)
                 for a in dets:
                     for b in dets:
                         if a != b and len(np.intersect1d(dets[a].ids, dets[b].ids)) >= board.min_corners:
@@ -549,7 +674,39 @@ def cmd_extrinsic(args):
             break
     src.close()
     cv2.destroyAllWindows()
+    print(f"  外参图已保存在 {img_dir}（{len(samples)} 组）")
+    solve_extrinsic(args, board, names, intr, info, samples)
 
+
+def extrinsic_samples_from_images(folder, board, names):
+    """读 extrinsic 保存的 001_cam1.png、001_cam2.png ... 重建样本"""
+    d = Path(folder)
+    groups = {}
+    for f in sorted(d.glob("*.png")):
+        k, _, nm = f.stem.partition("_")
+        if nm in names:
+            groups.setdefault(k, {})[names.index(nm)] = f
+    samples, size = [], {}
+    for k, files in sorted(groups.items()):
+        dets = {}
+        for i, f in files.items():
+            img = cv2.imdecode(np.fromfile(str(f), np.uint8), cv2.IMREAD_COLOR)
+            if img is None:
+                continue
+            size[i] = (img.shape[1], img.shape[0])
+            c = board.detect(img)
+            if c is not None:
+                dets[i] = c
+        print(f"  {k}: 检测到 {[names[i] for i in sorted(dets)]}")
+        if len(dets) >= 2:
+            samples.append(dets)
+    if len(size) < len(names):
+        raise SystemExit(f"{d} 里缺少某些相机的图")
+    return samples, [(size[i][0], size[i][1], 0) for i in range(len(names))]
+
+
+def solve_extrinsic(args, board, names, intr, info, samples):
+    N = len(names)
     # 两两 stereoCalibrate（固定内参），再从参考相机沿生成树串起来
     pair_T, pair_err = {}, {}
     for a in range(N):
@@ -567,7 +724,9 @@ def cmd_extrinsic(args):
                 continue
             e, _, _, _, _, R, T, _, _ = cv2.stereoCalibrate(
                 op, ia, ib, intr[a]["K"], intr[a]["dist"], intr[b]["K"], intr[b]["dist"],
-                tuple(info[a][:2]), flags=cv2.CALIB_FIX_INTRINSIC,
+                tuple(info[a][:2]),
+                flags=cv2.CALIB_FIX_INTRINSIC | (cv2.CALIB_RATIONAL_MODEL if max(
+                    len(np.ravel(intr[a]["dist"])), len(np.ravel(intr[b]["dist"]))) > 5 else 0),
                 criteria=(cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-6))
             pair_T[(a, b)] = (R, T.reshape(3, 1))
             pair_err[(a, b)] = e
@@ -1053,7 +1212,7 @@ class HeadPoseTracker:
         self.q_prev = qs
         Rs = quat_to_rot(qs)
         self.R_last, self.t_last = hf["R"], t
-        out.update(valid=True, center=cs, R=Rs, quat=qs, ypr=euler_zyx(self.ref.T @ Rs),
+        out.update(valid=True, center=cs, R=Rs, quat=qs, ypr=euler_zyx(self.ref.T @ Rs), R_rel=self.ref.T @ Rs,
                    src=hf["src"], flipped=hf["flipped"])
         self.last = out
         return out
@@ -1080,6 +1239,172 @@ def draw_head_axes_2d(img, cam, head, length=0.12):
     for k in range(3):
         cv2.arrowedLine(img, o, tuple(int(v) for v in proj[k + 1]), HEAD_AXIS_COLORS[k], 3 * s, cv2.LINE_AA,
                         tipLength=0.2)
+
+
+# ================================================================ 3D 头像（跟随头部姿态的简易头模型）
+class HeadAvatar:
+    """头部本地系（x 前, y 左, z 上，原点 = 双耳中点）下的多边形头模型：椭球脸/头发 + 眼、鼻、嘴、耳。
+    render() 用画家算法（按深度排序 + 背面剔除）cv2.fillPoly 画到任意正交视图；project_wire() 投影到相机画面。"""
+    SKIN, SKIN_DARK, HAIR = (150, 185, 235), (120, 150, 200), (40, 45, 60)
+    EYE, NOSE, MOUTH, EAR = (30, 30, 30), (60, 60, 220), (70, 40, 190), (130, 165, 220)
+
+    def __init__(self, depth=0.20, width=0.16, height=0.22, n_lat=12, n_lon=20):
+        a, b, c = depth / 2, width / 2, height / 2
+        self.abc = np.array([a, b, c])
+        off = np.array([0.01, 0.0, 0.02])  # 椭球中心相对双耳中点：略靠前、靠上
+        self.off = off
+        polys = []  # (顶点 (k,3), 颜色, 法向 or None(双面), 是否画线框)
+
+        def surf(th, ph):  # th: 0(顶)..pi(底)，ph: 0 = 正前方，逆时针向左
+            return off + np.array([a * np.sin(th) * np.cos(ph), b * np.sin(th) * np.sin(ph), c * np.cos(th)])
+
+        ths = np.linspace(0, np.pi, n_lat + 1)
+        phs = np.linspace(-np.pi, np.pi, n_lon + 1)
+        for i in range(n_lat):
+            for j in range(n_lon):
+                v = np.array([surf(ths[i], phs[j]), surf(ths[i], phs[j + 1]),
+                              surf(ths[i + 1], phs[j + 1]), surf(ths[i + 1], phs[j])])
+                m = (ths[i] + ths[i + 1]) / 2
+                p = (phs[j] + phs[j + 1]) / 2
+                cen = v.mean(0) - off
+                n = cen / self.abc ** 2
+                n /= np.linalg.norm(n)
+                front = abs(p) < np.radians(70)
+                if m < np.radians(50) or (m < np.radians(100) and abs(p) > np.radians(110)):
+                    col = self.HAIR  # 头顶和后脑勺是头发
+                elif front:
+                    col = self.SKIN
+                else:
+                    col = self.SKIN_DARK
+                polys.append((v, col, n, True))
+
+        def on_face(y, z, out=0.003):  # 正面椭球表面上 (y, z) 处的点
+            r = 1 - (y / b) ** 2 - ((z - off[2]) / c) ** 2
+            return np.array([off[0] + a * np.sqrt(max(r, 0.05)) + out, y, z])
+
+        def ellipse_on_face(yc, zc, ry, rz, k=10, out=0.003):
+            t = np.linspace(0, 2 * np.pi, k, endpoint=False)
+            return np.array([on_face(yc + ry * np.cos(q), zc + rz * np.sin(q), out) for q in t])
+
+        fwd = np.array([1.0, 0, 0])
+        for sgn in (1, -1):  # 眼睛（白眼 + 黑瞳）
+            polys.append((ellipse_on_face(sgn * 0.033, 0.035, 0.016, 0.009, out=0.002), (235, 235, 235), fwd, False))
+            polys.append((ellipse_on_face(sgn * 0.033, 0.035, 0.007, 0.007, out=0.004), self.EYE, fwd, False))
+            # 眉毛
+            polys.append((np.array([on_face(sgn * 0.018, 0.055, 0.003), on_face(sgn * 0.050, 0.058, 0.003),
+                                    on_face(sgn * 0.050, 0.052, 0.003), on_face(sgn * 0.018, 0.050, 0.003)]),
+                          self.HAIR, fwd, False))
+        # 鼻子：底边在脸上，鼻尖向前突出 3 cm
+        base_l, base_r, top = on_face(0.016, -0.005, 0), on_face(-0.016, -0.005, 0), on_face(0, 0.03, 0)
+        tip = on_face(0, 0.0, 0) + np.array([0.03, 0, 0])
+        for tri in ((top, base_l, tip), (top, tip, base_r), (base_l, base_r, tip)):
+            tri = np.array(tri)
+            n = np.cross(tri[1] - tri[0], tri[2] - tri[0])
+            n /= np.linalg.norm(n)
+            if n @ (tri.mean(0) - off) < 0:
+                n = -n
+            polys.append((tri, self.NOSE, n, True))
+        polys.append((ellipse_on_face(0, -0.045, 0.025, 0.007, k=12, out=0.002), self.MOUTH, fwd, False))
+        for sgn in (1, -1):  # 耳朵：两侧竖直的椭圆片，双面
+            t = np.linspace(0, 2 * np.pi, 10, endpoint=False)
+            ear = np.array([[-0.005 + 0.016 * np.cos(q), sgn * (b + 0.006), 0.005 + 0.028 * np.sin(q)] for q in t])
+            polys.append((ear, self.EAR, None, True))
+        self.polys = polys
+        self.last = None  # 最近一次有效的 (R, center)
+
+    def world_polys(self, R, c):
+        return [(c + v @ R.T, col, None if n is None else R @ n, wire) for v, col, n, wire in self.polys]
+
+    @staticmethod
+    def render(img, polys, M, t, scale, cx, cy, grey=False, alpha=1.0):
+        """正交视图：view = M·p + t，屏幕 = (cx + scale·v0, cy + scale·v1)，v2 = 深度（越大越远）"""
+        items = []
+        light = np.array([-0.4, -0.6, -0.7])
+        light /= np.linalg.norm(light)
+        for v, col, n, _ in polys:
+            q = v @ M.T + t
+            if n is not None:
+                nv = M @ n
+                if nv[2] > 0.05:  # 背面剔除
+                    continue
+                shade = 0.55 + 0.45 * max(0.0, float(nv @ light))
+            else:
+                shade = 0.85
+            if grey:
+                g = int(np.mean(col) * 0.6)
+                col = (g, g, g)
+            colr = tuple(int(min(255, ch * shade)) for ch in col)
+            pts = np.stack([cx + scale * q[:, 0], cy + scale * q[:, 1]], 1)
+            items.append((q[:, 2].mean(), pts, colr))
+        items.sort(key=lambda it: -it[0])  # 远的先画
+        layer = img.copy() if alpha < 1 else img
+        for _, pts, colr in items:
+            p = np.round(pts * 4).astype(np.int32)  # 2 位小数精度，fillPoly shift=2
+            cv2.fillPoly(layer, [p], colr, cv2.LINE_AA, shift=2)
+        if alpha < 1:
+            cv2.addWeighted(layer, alpha, img, 1 - alpha, 0, dst=img)
+
+    def project_wire(self, img, cam, R, c, color=(80, 255, 255)):
+        """把头模型线框（只画朝向相机的面）投影到相机画面"""
+        Rc, tc = cam["R"], cam["t"].ravel()
+        C = -Rc.T @ tc  # 相机中心
+        segs = []
+        for v, _, n, wire in self.world_polys(R, c):
+            if not wire:
+                continue
+            if n is not None and n @ (v.mean(0) - C) > 0:
+                continue
+            segs.append(v)
+        if not segs:
+            return
+        allv = np.vstack(segs)
+        if ((Rc @ allv.T).T + tc)[:, 2].min() <= 0.05:
+            return
+        proj, _ = cv2.projectPoints(allv, cv2.Rodrigues(Rc)[0], tc, cam["K"], cam["dist"])
+        proj = proj.reshape(-1, 2)
+        if not np.isfinite(proj).all() or np.abs(proj).max() > 1e5:
+            return
+        k = 0
+        lines = []
+        for v in segs:
+            lines.append(np.round(proj[k:k + len(v)] * 4).astype(np.int32))
+            k += len(v)
+        cv2.polylines(img, lines, True, color, 1, cv2.LINE_AA, shift=2)
+
+
+# 头像面板的固定视角：从人的正前方稍偏右上方看（不受 3D 视图鼠标旋转影响）
+def _panel_view():
+    M0 = np.array([[0, 1.0, 0], [0, 0, -1.0], [-1.0, 0, 0]])  # 面对面：屏幕右 = 头的左，屏幕下 = −上，深度 = −前
+    yaw, pitch = np.radians(-15), np.radians(10)
+    Rz_ = np.array([[np.cos(yaw), -np.sin(yaw), 0], [np.sin(yaw), np.cos(yaw), 0], [0, 0, 1]])
+    Ry_ = np.array([[np.cos(pitch), 0, np.sin(pitch)], [0, 1, 0], [-np.sin(pitch), 0, np.cos(pitch)]])
+    return M0 @ Rz_ @ Ry_
+
+
+PANEL_VIEW = _panel_view()
+
+
+def draw_avatar_panel(img, avatar, head, zeroed, x0, y0, size=200):
+    """img 上 (x0, y0) 处画头像面板：只按相对参考的 yaw/pitch/roll 转动"""
+    roi = img[y0:y0 + size, x0:x0 + size]
+    roi[:] = (roi * 0.25 + np.array([45, 35, 30]) * 0.75).astype(np.uint8)
+    valid = head is not None and head["valid"]
+    if valid:
+        avatar.panel_R = head["R_rel"]
+    R = getattr(avatar, "panel_R", None)
+    if R is None:
+        R = np.eye(3)
+    polys = avatar.world_polys(R, -avatar.off * 0)  # 双耳中点放在面板中心
+    HeadAvatar.render(roi, polys, PANEL_VIEW, np.zeros(3), size * 2.6, size / 2, size / 2 + 8, grey=not valid)
+    cv2.rectangle(img, (x0, y0), (x0 + size - 1, y0 + size - 1), (200, 200, 200), 1)
+    lbl = "HEAD (zeroed)" if zeroed else "HEAD (vs cam1)"
+    put_text_outlined(img, lbl, (x0 + 6, y0 + 16), 0.45, (230, 230, 230))
+    if valid:
+        yw, pt, rl = head["ypr"]
+        put_text_outlined(img, f"Y{yw:+5.0f} P{pt:+5.0f} R{rl:+5.0f}", (x0 + 6, y0 + size - 8), 0.45, (0, 255, 255))
+    else:
+        put_text_outlined(img, "no head", (x0 + 6, y0 + size - 8), 0.45, (150, 150, 150))
+
 
 
 # ================================================================ 3D viewer (OpenCV)
@@ -1166,6 +1491,17 @@ class Viewer3D:
             for j in range(len(P)):
                 if np.isfinite(P[j]).all():
                     cv2.circle(img, proj(P[j])[:2], 4, (240, 240, 240), -1, cv2.LINE_AA)
+        av = getattr(self, "avatar", None)
+        if av is not None and getattr(self, "show_avatar", True):
+            if head is not None and head["valid"]:
+                av.last = (head["R"], head["center"])
+            if av.last is not None:
+                Rv = Rx @ Rz
+                P2 = np.array([[1.0, 0, 0], [0, 0, -1.0], [0, 1.0, 0]])  # q → (屏幕x, 屏幕y向下, 深度)
+                M = P2 @ Rv @ B
+                t = -P2 @ Rv @ self.center
+                HeadAvatar.render(img, av.world_polys(*av.last), M, t, scale, S / 2, S / 2,
+                                  grey=not (head is not None and head["valid"]), alpha=0.9)
         if head is not None and head["valid"]:
             o = proj(B @ head["center"])
             for k in range(3):
@@ -1386,8 +1722,11 @@ def cmd_run(args):
         w_.start()
 
     viewer = Viewer3D(args.panel, up)
+    avatar = HeadAvatar() if head_tr is not None else None
+    viewer.avatar = avatar
+    ui_show = dict(avatar=True, wire=False)  # h = 头模型开关，m = 2D 画面上的头模型线框
     filt = OneEuro(args.min_cutoff, args.beta)
-    win = "stereo mocap  (START/STOP or r = record, z = zero head, space=pause, q=quit)"
+    win = "stereo mocap  (START/STOP or r = record, z = zero head, h = head model, m = head wire, space=pause, q=quit)"
     ui = dict(toggle=False, rect=(0, 0, 0, 0))
 
     def on_mouse(ev, x, y, flags, offset_x):
@@ -1473,9 +1812,15 @@ def cmd_run(args):
                     draw_2d(v, kp, sc if sc is not None else None, args.thr)
                     if head is not None and cams is not None:
                         draw_head_axes_2d(v, cams[ci], head)
+                        if ui_show["wire"] and head["valid"]:
+                            avatar.project_wire(v, cams[ci], head["R"], head["center"])
                     s = disp_h / v.shape[0]
                     views.append(cv2.resize(v, (int(v.shape[1] * s), disp_h)))
+                viewer.show_avatar = ui_show["avatar"]
                 panel3d, _ = viewer.render(X, cams, head=head)
+                if avatar is not None and ui_show["avatar"]:
+                    ps = min(200, args.panel // 2)
+                    draw_avatar_panel(panel3d, avatar, head, head_tr.zeroed, panel3d.shape[1] - ps - 8, 28, ps)
                 canvas = np.hstack(views + [panel3d])
                 y = 26
                 txt = [f"FPS {fps:5.1f}   latency {lat:5.0f} ms   det {workers[0].t_det * 1000:.0f}ms pose {workers[0].t_pose * 1000:.0f}ms"]
@@ -1492,7 +1837,7 @@ def cmd_run(args):
                         yw, pt, rl = head["ypr"]
                         c = head["center"]
                         txt.append(f"HEAD ({ref_s})  yaw {yw:+6.1f}  pitch {pt:+6.1f}  roll {rl:+6.1f}   "
-                                   f"pos {c[0]:+.2f} {c[1]:+.2f} {c[2]:+.2f} m   [z=zero, x=unzero]")
+                                   f"pos {c[0]:+.2f} {c[1]:+.2f} {c[2]:+.2f} m   [z=zero x=unzero h=avatar m=wire]")
                     else:
                         txt.append(f"HEAD ({ref_s})  -- invalid (head points missing) --   [z=zero, x=unzero]")
                 for t_ in txt:
@@ -1519,6 +1864,10 @@ def cmd_run(args):
                     paused = not paused
                 if key == ord("z") and head_tr is not None:
                     print("头部姿态置零" if head_tr.zero() else "头部姿态无效，无法置零", flush=True)
+                if key == ord("h"):
+                    ui_show["avatar"] = not ui_show["avatar"]
+                if key == ord("m"):
+                    ui_show["wire"] = not ui_show["wire"]
                 if key == ord("x") and head_tr is not None:
                     head_tr.reset_zero()
                     print("头部姿态参考恢复为“正对 cam1”", flush=True)
@@ -1589,6 +1938,8 @@ def main():
     p.add_argument("--name", default=None, help="相机名，默认 cam<索引>")
     p.add_argument("--n", type=int, default=30, help="采集多少张后自动计算")
     p.add_argument("--from-images", default=None, help="不开相机，用已保存的内参图文件夹重新计算")
+    p.add_argument("--dist-model", default="auto", choices=["auto", "k4", "k5", "rational"],
+                   help="畸变模型：auto = 交叉验证在 k4 和 rational(广角) 之间选")
 
     p = sub.add_parser("extrinsic", help="第 2 步：多相机外参（固定内参）")
     common(p); board(p)
@@ -1597,6 +1948,7 @@ def main():
     p.add_argument("--n", type=int, default=15, help="每对相邻相机需要的共同样本数")
     p.add_argument("--no-refine", dest="refine", action="store_false", help="不做联合优化")
     p.add_argument("--out", default=str(HERE / "calib" / "Calib.toml"))
+    p.add_argument("--from-images", default=None, help="不开相机，用已保存的外参图文件夹重新计算（如内参更新后）")
 
     p = sub.add_parser("run", help="实时动捕")
     common(p)
