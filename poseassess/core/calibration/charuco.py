@@ -285,3 +285,67 @@ def draw_board_pdf_hint(cb) -> str:
     return (f"ChArUco {cols}x{rows} squares, square {cb.square_size:g} mm, marker "
             f"{cb.marker_mm:g} mm, {cb.aruco_dict}" + (f", first id {cb.id_offset}"
                                                        if cb.id_offset else ""))
+
+
+def ids_from_grid(img: np.ndarray, grid_pts: np.ndarray, cb, px_per_square: int = 24,
+                  known: "CharucoDetection | None" = None):
+    """Number a full grid of ChArUco corners found WITHOUT ids (e.g. 4-corner mode, when
+    the markers are too small or blurred to decode).
+
+    `grid_pts` = (rows*per_row, 2) inner corners, row-major, in any of the 4 orientations
+    that keep the grid shape (identity, 180 deg, two mirrors). Each orientation is tested
+    by warping the image onto the printed board and correlating it with the rendered
+    board (markers included): the right one matches, the others put different marker
+    patterns on top of each other.
+
+    `known`: corners the detector did decode (>= 2) in the same image; when given, the
+    orientation that puts them on their own ids wins (the correlation is still reported).
+
+    Returns (points, ids, score, margin): points re-ordered so that points[k] is corner id
+    k, normalised correlation of the best orientation and its lead over the runner-up.
+    """
+    import cv2
+    gray = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    cols, rows = cb.squares
+    per_row, nrow = cols - 1, rows - 1
+    pts = np.asarray(grid_pts, np.float64).reshape(nrow, per_row, 2)
+    s = int(px_per_square)
+    board = make_board(cb)
+    ref = board.generateImage((cols * s, rows * s), marginSize=0, borderBits=1)
+    ref = ref.astype(np.float32)
+    gx, gy = np.meshgrid(np.arange(1, cols), np.arange(1, rows))
+    board_px = np.stack([gx.ravel() * s - 0.5, gy.ravel() * s - 0.5], 1)   # id order
+    # compare the inner part of the board (the outer half squares may be cut by fingers)
+    m = s // 2
+    cands = (pts, pts[::-1, ::-1], pts[:, ::-1], pts[::-1, :])
+    scores = []
+    for cand in cands:
+        H, _ = cv2.findHomography(board_px, cand.reshape(-1, 2))
+        if H is None:
+            scores.append(-1.0)
+            continue
+        warped = cv2.warpPerspective(gray, H, (cols * s, rows * s),
+                                     flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                                     borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
+        a = warped[m:-m, m:-m].ravel()
+        b = ref[m:-m, m:-m].ravel()
+        a = a - a.mean()
+        b = b - b.mean()
+        scores.append(float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-9)))
+    order = np.argsort(scores)[::-1]
+    best = int(order[0])
+    margin = scores[best] - scores[int(order[1])]
+    if known is not None and known.ids is not None and len(known.ids) >= 2:
+        kid = np.asarray(known.ids, int).reshape(-1)
+        kpt = np.asarray(known.points, np.float64).reshape(-1, 2)
+        ok = kid < nrow * per_row
+        dist = [float(np.median(np.linalg.norm(c.reshape(-1, 2)[kid[ok]] - kpt[ok], axis=1)))
+                for c in cands]
+        spacing = float(np.median(np.linalg.norm(np.diff(pts, axis=1), axis=2)))
+        j = int(np.argmin(dist))
+        if dist[j] < 0.25 * spacing:
+            if j != best:
+                margin = 0.0
+            best = j
+    ids = np.arange(nrow * per_row, dtype=np.int32)
+    return cands[best].reshape(-1, 2).copy(), ids, scores[best], margin

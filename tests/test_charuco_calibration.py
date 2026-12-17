@@ -210,3 +210,26 @@ def test_checkerboard_projects_unchanged(tmp_path):
     q = Project.load(p.root)
     assert not q.config.checkerboard.is_charuco
     assert q.config.extrinsic_cb() is q.config.checkerboard
+
+
+@pytest.mark.parametrize("flip", ["none", "rot180", "mirror_rows", "mirror_cols"])
+def test_four_corner_mode_finds_ids_on_small_board(flip):
+    """Board too small for the marker decoder: 4 clicks -> grid -> ids from the pattern."""
+    from poseassess.core.calibration.board_detect import corners_from_outer4
+    cb = charuco_cb()
+    K = make_K(640, 480, 70)
+    rvec, tvec = look_at((0.35, -0.25, 0.75), (0.1, 0.07, 0.0))   # ~150 px wide, tilted
+    img = render(cb, 0.035, rvec, tvec, K, size=(640, 480), blur=1.2)
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
+    ids_all = np.arange(ch.n_corners(cb))
+    true, _ = cv2.projectPoints(ch.world_points(cb, ids_all, 0.035), rvec, tvec, K, None)
+    true = true.reshape(4, 6, 2)
+    outer = np.array([true[0, 0], true[0, -1], true[-1, -1], true[-1, 0]])
+    clicks = outer[[2, 0, 3, 1]] + np.random.default_rng(3).normal(0, 1.5, (4, 2))
+    grid = corners_from_outer4(gray, cb.corners_nb, clicks).reshape(4, 6, 2)
+    grid = {"none": grid, "rot180": grid[::-1, ::-1], "mirror_rows": grid[::-1],
+            "mirror_cols": grid[:, ::-1]}[flip]
+    pts, ids, score, margin = ch.ids_from_grid(gray, grid.reshape(-1, 2), cb)
+    err = np.linalg.norm(pts - true.reshape(-1, 2), axis=1)
+    assert np.median(err) < 0.5, (score, margin)
+    assert margin > 0.03

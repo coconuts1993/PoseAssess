@@ -31,6 +31,7 @@ class CornerPicker(QGraphicsView):
     # Emitted in the special click modes (see `start_click_mode`).
     origin_picked = Signal(float, float)
     four_clicked = Signal(list)
+    point_removed = Signal(int)   # index of a point removed by right-click
 
     def __init__(self):
         super().__init__()
@@ -47,6 +48,9 @@ class CornerPicker(QGraphicsView):
         self._label_items: list[QGraphicsSimpleTextItem] = []
         self._dragging: Optional[int] = None
         self._maybe_add: bool = False
+        # False for ChArUco: every corner needs its id, so points come only from the
+        # detector / 4-corner mode (they can still be dragged or removed)
+        self.allow_add: bool = True
         self._press_view = None
         self._gray: Optional[np.ndarray] = None   # for sub-pixel corner snapping
         # OFF by default: on densely-packed boards snapping can jump to the wrong
@@ -301,6 +305,7 @@ class CornerPicker(QGraphicsView):
             if i is not None:
                 self._rebuild_without(i)
                 self.user_edited = True
+                self.point_removed.emit(i)
             return
         if ev.button() == Qt.LeftButton:
             self._press_view = view_pt
@@ -344,6 +349,8 @@ class CornerPicker(QGraphicsView):
                 if self._pix_item and self._scene.sceneRect().contains(scene_pt):
                     if self.click_mode:
                         self._mode_click(scene_pt)
+                        return
+                    if not self.allow_add:
                         return
                     self._add_point(self._snap_corner(scene_pt))  # sub-pixel snap
                     self.user_edited = True

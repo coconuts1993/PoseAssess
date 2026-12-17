@@ -269,7 +269,7 @@ class CalibrationPage(BasePage):
         lv.addLayout(rotrow)
         # order / origin tools of the plain checkerboard; a ChArUco board's corner ids fix
         # the order and the origin, so these are disabled for it
-        self._grid_only_buttons = [ok_origin, set_origin, four, rev, rot_cw, rot_ccw]
+        self._grid_only_buttons = [ok_origin, set_origin, rev, rot_cw, rot_ccw]
         self.snap_chk = QCheckBox("Snap clicks to corner (sub-pixel)")
         self.snap_chk.setChecked(False)
         self.snap_chk.setToolTip("Optional: refine a click to the exact nearby "
@@ -319,6 +319,7 @@ class CalibrationPage(BasePage):
         self.picker.points_changed.connect(self._on_points_changed)
         self.picker.origin_picked.connect(self._on_origin_picked)
         self.picker.four_clicked.connect(self._on_four_clicked)
+        self.picker.point_removed.connect(self._on_point_removed)
         # per camera: {"source": auto|manual|four|adjusted, "origin_confirmed": bool, ...}
         self._corner_meta: dict[int, dict] = {}
         root.addWidget(self.picker, 1)
@@ -731,6 +732,7 @@ class CalibrationPage(BasePage):
             return
         cam = self.corner_cam.currentIndex() + 1
         charuco = proj.config.extrinsic_cb().is_charuco
+        self.picker.allow_add = not charuco
         for b in getattr(self, "_grid_only_buttons", []):
             if b.property("tip0") is None:
                 b.setProperty("tip0", b.toolTip())
@@ -795,7 +797,9 @@ class CalibrationPage(BasePage):
         if proj.config.extrinsic_cb().is_charuco:
             r = auto_detect_extrinsic_corners(proj, cam, save=True)
             if not r.ok:
-                self._set_auto_status(r.message, "bad")
+                self._set_auto_status(r.message + "<br><b>Use 4-corner mode: click the 4 "
+                                      "outermost inner corners; the ids are found from the "
+                                      "board pattern.</b>", "bad")
                 return
             self._load_corner_image()
             self._set_auto_status(r.message + " - saved.", "ok")
@@ -847,8 +851,9 @@ class CalibrationPage(BasePage):
         msg = f"Board found on {len(found)}/{len(results)} cameras."
         if charuco:
             if missing:
-                msg += ("\nNot found: " + ", ".join(missing) + " - bring the board closer / "
-                        "check the board settings, record the extrinsic video again.")
+                msg += ("\nNot found: " + ", ".join(missing) + " - pick that camera and use "
+                        "4-corner mode (click the 4 outermost inner corners), or bring the "
+                        "board closer and capture again.")
             msg += ("\n\nChArUco: the corners are saved with their ids and the origin is "
                     "corner id 0 in every camera. Next: ▶ Run calibration.")
             QMessageBox.information(self, "Auto-detect", msg)
@@ -867,7 +872,8 @@ class CalibrationPage(BasePage):
         self.picker.start_click_mode(mode)
         self._set_auto_status(
             "Click the ORIGIN corner of the board…" if mode == "origin"
-            else "Click the 4 outermost inner corners (any order)… right-click cancels",
+            else "Click the 4 outermost INNER corners of the board (any order; the "
+                 "corners one square in from the board edge)… right-click cancels",
             "warn")
 
     def _learn_origin_colour(self, pts):
@@ -932,14 +938,13 @@ class CalibrationPage(BasePage):
         from poseassess.core.calibration.board_detect import corners_from_outer4
         from poseassess.core.calibration.origin import canonicalize
         cb = proj.config.extrinsic_cb()
-        if cb.is_charuco:
-            QMessageBox.information(self, "4-corner mode",
-                                    "Not needed for a ChArUco board: use Auto-detect.")
-            return
         try:
             pts = corners_from_outer4(gray, cb.corners_nb, clicks)
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, "4-corner mode", f"Could not build the grid: {e}")
+            return
+        if cb.is_charuco:
+            self._four_charuco(gray, pts, cb)
             return
         g = canonicalize(gray, pts, cb.corners_nb, origin_square=cb.origin_square,
                          invert_z=getattr(cb, "invert_z", False))
@@ -949,6 +954,49 @@ class CalibrationPage(BasePage):
                                                      "origin_confirmed": False}
         self._set_auto_status("Grid filled from 4 clicks. Check the corners and the "
                               "GREEN origin, then Origin OK / Set origin.", "warn")
+
+    def _on_point_removed(self, idx: int):
+        """Keep the ChArUco ids in step when a corner is removed by right-click."""
+        proj = self.state.project
+        if not proj or not proj.config.extrinsic_cb().is_charuco:
+            return
+        cam = self._cur_corner_cam()
+        ids = getattr(self, "_charuco_ids", {}).get(cam)
+        if ids is not None and 0 <= idx < len(ids):
+            import numpy as np
+            self._charuco_ids[cam] = np.delete(np.asarray(ids), idx)
+            self._on_points_changed(len(self.picker.points()))
+
+    def _four_charuco(self, gray, pts, cb):
+        """ChArUco board the detector cannot read (too small / blurred markers): the grid
+        comes from the 4 clicks, the corner ids from matching the image against the
+        printed board (and the markers the detector did read)."""
+        from poseassess.core.calibration import charuco as C
+        cam = self._cur_corner_cam()
+        try:
+            known = C.detect_charuco(gray, cb)
+        except Exception:  # noqa: BLE001
+            known = None
+        pts, ids, score, margin = C.ids_from_grid(gray, pts, cb, known=known)
+        self.picker.set_points([tuple(p) for p in pts])
+        self.picker.set_grid_shape(cb.corners_nb)
+        self._charuco_ids = getattr(self, "_charuco_ids", {})
+        self._charuco_ids[cam] = ids
+        self._corner_meta[cam] = {"source": "four", "method": "charuco-4click",
+                                  "match_score": round(score, 3),
+                                  "match_margin": round(margin, 3),
+                                  "origin_confirmed": True}
+        self._on_points_changed(len(pts))
+        n_known = 0 if known is None or known.ids is None else len(known.ids)
+        sure = margin >= 0.03 or n_known >= 2
+        self._set_auto_status(
+            f"ChArUco grid from 4 clicks: {len(pts)} corners, ids from the board pattern "
+            f"(match {score:.2f}, lead {margin:.2f}"
+            + (f", {n_known} decoded markers agree" if n_known >= 2 else "") + "). "
+            "GREEN = corner id 0. Drag any corner that is off, then Save corners."
+            + ("" if sure else "<br><b>Low confidence: check that the GREEN corner is "
+                               "the same board corner as in the other cameras.</b>"),
+            "ok" if sure else "warn")
 
     def _rotate_corners(self, clockwise: bool):
         proj = self.state.project
@@ -975,8 +1023,9 @@ class CalibrationPage(BasePage):
             ids = getattr(self, "_charuco_ids", {}).get(cam)
             if ids is None or len(ids) != len(pts):
                 QMessageBox.warning(self, "Save corners",
-                                    "ChArUco corners need their ids: run Auto-detect "
-                                    "(points cannot be added or removed by hand).")
+                                    "ChArUco corners need their ids: run Auto-detect or "
+                                    "4-corner mode (corners can be dragged, but not added "
+                                    "or removed by hand).")
                 return
             import datetime
             meta = dict(self._corner_meta.get(cam) or {})
