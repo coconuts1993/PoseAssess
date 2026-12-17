@@ -147,6 +147,7 @@ Write-Host "uv: $uv"
 $env:UV_PYTHON_INSTALL_DIR = Join-Path $Tools 'python'
 $env:UV_PYTHON_PREFERENCE = 'only-managed'
 $env:UV_LINK_MODE = 'copy'
+$env:UV_CACHE_DIR = Join-Path $Tools 'uv-cache'   # downloads stay inside this folder too
 
 # ---------------------------------------------------------------- 3. Python
 Write-Step 3 "Installing a private Python $PythonVersion (in .tools\python)"
@@ -186,6 +187,9 @@ if ($Gpu -eq 'dml') {
 } else {
     Invoke-Native 'Removing GPU onnxruntime variants' $uv @('pip', 'uninstall', '--python', $VenvPy, 'onnxruntime-directml', 'onnxruntime-gpu')
 }
+# The packages are copied into .venv, so the ~2 GB download cache is no longer needed
+# (a later run only downloads packages whose pinned version changed).
+Invoke-Native 'Cleaning the download cache' $uv @('cache', 'clean')
 
 # ---------------------------------------------------------------- 5. check
 Write-Step 5 'Checking the installation'
