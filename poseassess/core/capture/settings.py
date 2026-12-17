@@ -5,7 +5,8 @@
      "output_fps": 30,            # null: use the project's frame_rate
      "keep_raw": true,            # keep camNN.mkv in the recording folder after export
      "subject": "",
-     "latency_ms": 0.0}           # camera capture latency, see below
+     "latency_ms": 0.0,           # camera capture latency, see below
+     "auto": {"mode": "timer", "countdown_s": 5, ...}}   # "Auto record" box, see AUTO_DEFAULTS
 
 ``source`` is a device index (int), or a string (URL / video file; a file loops, for tests).
 
@@ -57,6 +58,36 @@ class CameraSetting:
                    _ms(d.get("latency_ms")))
 
 
+# "Auto record" box of 3b. Capture (poseassess.core.capture.autorecord)
+AUTO_DEFAULTS = {
+    "mode": "manual",       # manual | timer | person
+    "countdown_s": 5,       # timer: wait before the take starts
+    "duration_s": 10,       # timer: take length (0: until stopped)
+    "watch": "cam01",       # person: camera the person detector watches
+    "start_hold_s": 0.5,    # person: in view this long -> start
+    "stop_hold_s": 2.0,     # person: nobody in view this long -> stop
+}
+
+
+def auto_settings(d) -> dict:
+    """``AUTO_DEFAULTS`` updated with the valid entries of ``d``."""
+    out = dict(AUTO_DEFAULTS)
+    if not isinstance(d, dict):
+        return out
+    if d.get("mode") in ("manual", "timer", "person"):
+        out["mode"] = d["mode"]
+    if isinstance(d.get("watch"), str) and d["watch"]:
+        out["watch"] = d["watch"]
+    for k in ("countdown_s", "duration_s", "start_hold_s", "stop_hold_s"):
+        try:
+            v = float(d[k])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if 0.0 <= v <= 36000.0:
+            out[k] = v
+    return out
+
+
 @dataclass
 class CaptureSettings:
     cameras: dict[str, CameraSetting] = field(default_factory=dict)
@@ -64,18 +95,21 @@ class CaptureSettings:
     keep_raw: bool = True
     subject: str = ""
     latency_ms: float = 0.0
+    auto: dict = field(default_factory=lambda: dict(AUTO_DEFAULTS))
 
     def to_dict(self) -> dict:
         return {"cameras": {k: v.to_dict() for k, v in sorted(self.cameras.items())},
                 "output_fps": self.output_fps, "keep_raw": self.keep_raw,
-                "subject": self.subject, "latency_ms": self.latency_ms}
+                "subject": self.subject, "latency_ms": self.latency_ms,
+                "auto": auto_settings(self.auto)}
 
     @classmethod
     def from_dict(cls, d: dict) -> CaptureSettings:
         fps = d.get("output_fps")
         return cls({k: CameraSetting.from_dict(v) for k, v in (d.get("cameras") or {}).items()},
                    None if fps in (None, "", 0) else int(fps), bool(d.get("keep_raw", True)),
-                   str(d.get("subject") or ""), _ms(d.get("latency_ms")) or 0.0)
+                   str(d.get("subject") or ""), _ms(d.get("latency_ms")) or 0.0,
+                   auto_settings(d.get("auto")))
 
     def latency_s(self, cams) -> dict[str, float]:
         """``{cam: capture latency in s}`` for the export (camera override, else global)."""
@@ -117,6 +151,7 @@ def load_capture_settings(project) -> CaptureSettings:
             s.cameras[k] = loaded.cameras[k]
     s.output_fps, s.keep_raw, s.subject = loaded.output_fps, loaded.keep_raw, loaded.subject
     s.latency_ms = loaded.latency_ms
+    s.auto = loaded.auto
     return s
 
 
