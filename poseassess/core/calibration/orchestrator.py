@@ -17,7 +17,7 @@ import numpy as np
 from .intrinsic import calibrate_intrinsic_camera, IntrinsicResult
 from .extrinsic import (
     calibrate_extrinsic_camera, ExtrinsicResult, load_clicked_points,
-    save_clicked_points, align_extrinsics,
+    save_clicked_points, align_extrinsics, load_clicked_ids, charuco_extrinsics,
 )
 from .write_yml import write_intri_yml, write_extri_yml, convert_yml_to_toml
 
@@ -78,6 +78,7 @@ def auto_extract_intrinsic_frames(
     step: int = 15,
     min_center_dist_frac: float = 0.08,
     progress: Optional[ProgressFn] = None,
+    board=None,
 ) -> list[Path]:
     """Scan a video and save well-spread frames where the checkerboard is found.
 
@@ -114,7 +115,14 @@ def auto_extract_intrinsic_frames(
         if not ok:
             break
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        found, corners = cv2.findChessboardCorners(gray, pattern, flags=flags)
+        if board is not None and getattr(board, "is_charuco", False):
+            from .charuco import detect_charuco, spread_ok
+            det = detect_charuco(gray, board)
+            # ChArUco: partial boards are fine, but keep views with enough spread
+            found = det.ok and spread_ok(det.points) and len(det.ids) >= 0.4 * det.n_total
+            corners = det.points if found else None
+        else:
+            found, corners = cv2.findChessboardCorners(gray, pattern, flags=flags)
         if found:
             center = corners.reshape(-1, 2).mean(axis=0)
             if all(np.linalg.norm(center - c) >= min_dist for c in kept_centers):
@@ -162,10 +170,13 @@ def calibrate_project(project, progress: Optional[ProgressFn] = None) -> Calibra
         frames_dir = project.intrinsic_cam_dir(i)
         log(f"[intrinsic] cam{i:02d}: calibrating from {frames_dir}")
         res = calibrate_intrinsic_camera(
-            frames_dir, cb.corners_nb, cb.square_size, camera_index=i, progress=progress
+            frames_dir, cb.corners_nb, cb.square_size, camera_index=i, progress=progress,
+            board=cb,
         )
         log(f"[intrinsic] cam{i:02d}: RMS={res.rms_error:.3f}px "
             f"({res.frames_used}/{res.frames_total} frames)")
+        for w in res.warnings:
+            log(f"[intrinsic] cam{i:02d}: WARNING {w}")
         intr.append(res)
 
     # ---- extrinsic ----
@@ -180,21 +191,9 @@ def calibrate_project(project, progress: Optional[ProgressFn] = None) -> Calibra
     # board is seen rotated. `align_extrinsics` figures this out (the EasyMocap
     # equivalent is storing keypoints3d per clicked point); it only affects the
     # internal correspondence, not the user's marks.
-    square_m = cb.square_size / 1000.0
     intr_by_cam = {r.camera_index: r for r in intr}
-    corners_by_cam: dict[int, np.ndarray] = {}
-    for i in range(1, n + 1):
-        points_file = project.extrinsic_points_file(i)
-        if not points_file.exists():
-            raise FileNotFoundError(
-                f"cam{i:02d}: missing clicked corners {points_file}. "
-                f"Click the extrinsic board corners in the GUI first."
-            )
-        corners_by_cam[i] = load_clicked_points(points_file)
-    extr, _aligned = align_extrinsics(
-        intr_by_cam, corners_by_cam, cb.corners_nb, square_m,
-        invert_z=getattr(cb, "invert_z", False), progress=log,
-    )  # note: does NOT write points.json back — the user's marks are untouched
+    extr, _aligned, _ids = solve_project_extrinsics(project, intr_by_cam, progress=log)
+    # note: does NOT write points.json back - the user's marks are untouched
 
     # ---- write yml + convert to Calib.toml ----
     write_intri_yml(project.intri_yml, intr)
@@ -205,6 +204,46 @@ def calibrate_project(project, progress: Optional[ProgressFn] = None) -> Calibra
     log(f"[calib] wrote {calib_toml}")
 
     return CalibrationOutcome(intrinsics=intr, extrinsics=extr, calib_toml=calib_toml)
+
+
+def solve_project_extrinsics(project, intr_by_cam: dict, progress: Optional[ProgressFn] = None):
+    """Solve every camera's pose from its saved extrinsic corners (points.json).
+
+    Plain checkerboard: `align_extrinsics` (corner-order search, origin = the marked
+    corner 0). ChArUco: `charuco_extrinsics` (origin = corner id 0, fixed by the
+    markers). Board squares are configured in mm; the extrinsics are solved in METRES
+    so the world frame is metric (what Pose2Sim triangulation + OpenSim expect).
+
+    Returns (results, corners_by_cam in solver order, ids_by_cam or None)."""
+    def log(msg: str) -> None:
+        if progress:
+            progress(msg)
+
+    n = project.config.num_cameras
+    eb = project.config.extrinsic_cb()
+    square_m = eb.square_size / 1000.0
+    corners_by_cam, ids_by_cam = {}, {}
+    for i in range(1, n + 1):
+        if i not in intr_by_cam:
+            continue
+        points_file = project.extrinsic_points_file(i)
+        if not points_file.exists():
+            raise FileNotFoundError(
+                f"cam{i:02d}: missing extrinsic corners {points_file}. "
+                f"Detect (or click) the extrinsic board corners in the GUI first."
+            )
+        corners_by_cam[i] = load_clicked_points(points_file)
+        ids_by_cam[i] = load_clicked_ids(points_file)
+    if eb.is_charuco:
+        log(f"[extrinsic] ChArUco board: origin = corner id 0 (same corner in every camera)")
+        extr = charuco_extrinsics(intr_by_cam, corners_by_cam, ids_by_cam, eb, square_m,
+                                  invert_z=getattr(eb, "invert_z", False), progress=log)
+        return extr, corners_by_cam, ids_by_cam
+    extr, aligned = align_extrinsics(
+        intr_by_cam, corners_by_cam, eb.corners_nb, square_m,
+        invert_z=getattr(eb, "invert_z", False), progress=log,
+    )
+    return extr, aligned, None
 
 
 def resolve_extrinsics_only(project, progress: Optional[ProgressFn] = None) -> Path:
@@ -233,12 +272,7 @@ def resolve_extrinsics_only(project, progress: Optional[ProgressFn] = None) -> P
                          "the full calibration")
     intr_by_cam = {i + 1: SimpleNamespace(K=cams[i]["K"], dist=cams[i]["dist"])
                    for i in range(n)}
-    corners_by_cam = {i: load_clicked_points(project.extrinsic_points_file(i))
-                      for i in range(1, n + 1)}
-    extr, _ = align_extrinsics(
-        intr_by_cam, corners_by_cam, cb.corners_nb, cb.square_size / 1000.0,
-        invert_z=getattr(cb, "invert_z", False), progress=log,
-    )
+    extr, _, _ = solve_project_extrinsics(project, intr_by_cam, progress=log)
     _patch_calib_extrinsics(calib_toml, {r.camera_index: r for r in extr})
     log(f"[calib] re-solved extrinsics (invert_z={getattr(cb, 'invert_z', False)})")
     return calib_toml
@@ -282,6 +316,7 @@ class AutoCornersResult:
     origin_reason: str = ""
     square_colour: str = ""
     message: str = ""
+    ids: Optional[np.ndarray] = None   # ChArUco corner ids (None for a plain grid)
 
 
 def auto_detect_extrinsic_corners(project, camera_index: int,
@@ -297,7 +332,7 @@ def auto_detect_extrinsic_corners(project, camera_index: int,
     from .board_detect import detect_in_frames, iter_video_frames
     from .origin import canonicalize
 
-    cb = project.config.checkerboard
+    cb = project.config.extrinsic_cb()
     folder = project.extrinsic_cam_dir(camera_index)
     imgs = sorted(p for p in folder.glob("*") if p.suffix.lower() in (".jpg", ".jpeg", ".png"))
     vids = sorted(p for p in folder.glob("*") if p.suffix in VIDEO_EXTS)
@@ -317,6 +352,10 @@ def auto_detect_extrinsic_corners(project, camera_index: int,
                 if first_img is None:
                     first_img = im
                 yield im
+
+    eb = project.config.extrinsic_cb()
+    if eb.is_charuco:
+        return _auto_detect_charuco(project, camera_index, eb, frames(), save)
 
     det = detect_in_frames(frames(), cb.corners_nb, max_frames=len(imgs) + 40 * len(vids))
     res = AutoCornersResult(camera_index, det.ok, method=det.method,
@@ -344,6 +383,44 @@ def auto_detect_extrinsic_corners(project, camera_index: int,
     return res
 
 
+def _auto_detect_charuco(project, camera_index: int, eb, frames, save: bool,
+                         max_frames: int = 60) -> AutoCornersResult:
+    """ChArUco corners of the static extrinsic board, median-fused over the frames. The
+    origin is corner id 0 by construction, so it is marked confirmed."""
+    from .charuco import detect_charuco, fuse_static, n_corners
+
+    dets, tried = [], 0
+    for im in frames:
+        if tried >= max_frames:
+            break
+        tried += 1
+        d = detect_charuco(im, eb)
+        if d.ok:
+            dets.append(d)
+    pts, ids, spread = fuse_static(dets)
+    res = AutoCornersResult(camera_index, pts is not None, method="charuco",
+                            frames_used=len(dets), frames_tried=tried, spread_px=spread)
+    total = n_corners(eb)
+    if pts is None:
+        res.message = ("ChArUco board not found (move it closer / check the board settings)"
+                       if tried else "no extrinsic frame or video found")
+        return res
+    res.points = pts
+    res.origin_confident = True
+    res.origin_reason = "ChArUco corner id 0"
+    has0 = bool((ids == 0).any())
+    res.message = (f"{len(ids)}/{total} ChArUco corners, found in {len(dets)}/{tried} frames; "
+                   f"origin = corner id 0" + ("" if has0 else " (outside this view - fine)"))
+    if save:
+        save_clicked_points(project.extrinsic_points_file(camera_index), pts, ids=ids, meta={
+            "source": "auto", "method": "charuco", "frames_used": int(len(dets)),
+            "spread_px": round(float(spread), 3), "origin_confident": True,
+            "origin_confirmed": True, "reviewed": True,
+        })
+    res.ids = ids
+    return res
+
+
 def assess_project_calibration(project, outcome=None):
     """Red/yellow/green report for the current calibration (see quality.py).
 
@@ -366,10 +443,12 @@ def assess_project_calibration(project, outcome=None):
         cams = read_calib_for_projection(calib)
         intr_by_cam = {i + 1: SimpleNamespace(K=cams[i]["K"], dist=cams[i]["dist"])
                        for i in range(min(n, len(cams)))}
-    corners_by_cam = {i: load_clicked_points(project.extrinsic_points_file(i))
-                      for i in range(1, n + 1)}
-    square_m = cb.square_size / 1000.0
-    extr, aligned = align_extrinsics(intr_by_cam, corners_by_cam, cb.corners_nb, square_m,
-                                     invert_z=getattr(cb, "invert_z", False))
-    return assess(intr_by_cam, aligned, extr, cb.corners_nb, square_m,
-                  invert_z=getattr(cb, "invert_z", False))
+    eb = project.config.extrinsic_cb()
+    square_m = eb.square_size / 1000.0
+    extr, aligned, ids = solve_project_extrinsics(project, intr_by_cam)
+    if ids is not None:
+        from .quality import assess_charuco
+        return assess_charuco(intr_by_cam, aligned, ids, extr, eb, square_m,
+                              invert_z=getattr(eb, "invert_z", False))
+    return assess(intr_by_cam, aligned, extr, eb.corners_nb, square_m,
+                  invert_z=getattr(eb, "invert_z", False))

@@ -51,16 +51,30 @@ def load_clicked_points(points_file: Path) -> np.ndarray:
 
 
 def save_clicked_points(points_file: Path, points: Sequence[Sequence[float]],
-                        meta: Optional[dict] = None) -> None:
+                        meta: Optional[dict] = None,
+                        ids: Optional[Sequence[int]] = None) -> None:
     """Write corners as `{"points": [[x, y], ...]}`. `meta` (how the corners were
     obtained, whether the operator reviewed them, ...) is stored alongside under
-    `"meta"`; readers that only know `"points"` ignore it."""
+    `"meta"`; readers that only know `"points"` ignore it. `ids` (ChArUco corner ids,
+    one per point) are stored under `"ids"`."""
     points_file.parent.mkdir(parents=True, exist_ok=True)
     data = {"points": [[float(x), float(y)] for x, y in points]}
+    if ids is not None:
+        data["ids"] = [int(i) for i in ids]
     if meta:
         data["meta"] = meta
     with open(points_file, "w") as f:
         json.dump(data, f, indent=2)
+
+
+def load_clicked_ids(points_file: Path) -> Optional[np.ndarray]:
+    """ChArUco corner ids saved with the points (`"ids"`), or None (plain grid)."""
+    try:
+        with open(points_file) as f:
+            ids = json.load(f).get("ids")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return None if ids is None else np.asarray(ids, int)
 
 
 def load_points_meta(points_file: Path) -> dict:
@@ -359,3 +373,64 @@ def _rodrigues(rvec: np.ndarray) -> tuple[np.ndarray, None]:
     import cv2
     R, _ = cv2.Rodrigues(np.asarray(rvec, np.float64).reshape(3, 1))
     return np.asarray(R, np.float64), None
+
+
+# --------------------------------------------------------------------------- #
+# ChArUco: every corner carries its id, so the 2D<->3D correspondence (and with it
+# the origin and the axes) is known in every camera - no ordering search needed.
+# --------------------------------------------------------------------------- #
+def charuco_extrinsics(
+    intr_by_cam: dict,
+    corners_by_cam: dict,
+    ids_by_cam: dict,
+    board,
+    square: float,
+    invert_z: bool = False,
+    reproj_warn_px: float = 3.0,
+    progress=None,
+) -> list[ExtrinsicResult]:
+    """solvePnP per camera with the ChArUco corner ids -> world points (origin = corner
+    id 0, see `charuco.world_points`). `square` in world units (metres). Logs each
+    camera's own error and the multi-view error over the corners seen by all cameras."""
+    from .charuco import world_points
+
+    def log(msg: str) -> None:
+        if progress:
+            progress(msg)
+
+    results = []
+    cams, idx = [], sorted(corners_by_cam)
+    for i in idx:
+        ids = ids_by_cam.get(i)
+        pts = np.asarray(corners_by_cam[i], np.float64).reshape(-1, 2)
+        if ids is None or len(ids) != len(pts):
+            raise ValueError(f"cam{i:02d}: corners have no ChArUco ids - run Auto-detect again")
+        if len(ids) < 4:
+            raise RuntimeError(f"cam{i:02d}: only {len(ids)} ChArUco corners")
+        objp = world_points(board, ids, square, invert_z=invert_z)
+        sol = _solve_pose(objp, pts, intr_by_cam[i].K, intr_by_cam[i].dist)
+        if sol is None:
+            raise RuntimeError(f"cam{i:02d}: solvePnP failed")
+        rvec, tvec, err = sol
+        R, _ = _rodrigues(rvec)
+        results.append(ExtrinsicResult(camera_index=i, rvec=rvec, R=R, T=tvec, reproj_error=err))
+        cams.append({"K": np.asarray(intr_by_cam[i].K, float),
+                     "dist": np.asarray(intr_by_cam[i].dist, float).reshape(1, -1),
+                     "rvec": rvec, "tvec": tvec})
+        warn = "  <-- BAD: re-capture this camera" if err > reproj_warn_px else ""
+        log(f"[extrinsic] cam{i:02d}: {len(ids)} ChArUco corners, own fit {err:.2f}px{warn}")
+    common = set(ids_by_cam[idx[0]].tolist())
+    for i in idx[1:]:
+        common &= set(ids_by_cam[i].tolist())
+    common = sorted(common)
+    if len(idx) >= 2 and len(common) >= 2:
+        sub = []
+        for i in idx:
+            m = {int(k): n for n, k in enumerate(ids_by_cam[i])}
+            sub.append(np.asarray(corners_by_cam[i], float)[[m[k] for k in common]])
+        mean_px, per_cam, _ = _multiview_reproj(cams, sub)
+        log(f"[extrinsic] multi-view over {len(common)} common corners: {mean_px:.2f}px ("
+            + ", ".join(f"cam{i:02d} {e:.2f}" for i, e in zip(idx, per_cam)) + ")")
+    elif len(idx) >= 2:
+        log("[extrinsic] fewer than 2 corners seen by every camera - multi-view check skipped")
+    return results

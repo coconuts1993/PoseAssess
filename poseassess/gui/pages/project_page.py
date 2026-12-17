@@ -6,6 +6,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -142,9 +143,15 @@ class ProjectPage(BasePage):
         self.backend_combo.setToolTip(
             "2D pose model. RTMPose t/m/x share the HALPE_26 skeleton, so they "
             "give a clean same-downstream accuracy comparison.")
-        self.corners_h = QSpinBox(); self.corners_h.setRange(2, 30); self.corners_h.setValue(4)
-        self.corners_w = QSpinBox(); self.corners_w.setRange(2, 30); self.corners_w.setValue(7)
-        self.square = QDoubleSpinBox(); self.square.setRange(1, 1000); self.square.setValue(60.0); self.square.setSuffix(" mm")
+        from ..widgets.board_editor import BoardEditor
+        self.board_edit = BoardEditor()
+        self.board_edit.set_board(CheckerboardConfig(corners_nb=[4, 7], square_size=60.0))
+        self.sep_ext = QCheckBox("Use a different board for the extrinsics (scene)")
+        self.sep_ext.setToolTip("e.g. a small ChArUco for the intrinsics, a big one on the "
+                                "floor for the extrinsics")
+        self.ext_board_edit = BoardEditor()
+        self.ext_board_edit.setVisible(False)
+        self.sep_ext.toggled.connect(self.ext_board_edit.setVisible)
 
         form.addRow("Session name", self.name_edit)
         form.addRow("Cameras", self.cameras_spin)
@@ -153,11 +160,9 @@ class ProjectPage(BasePage):
         self.openpose_row = self._build_openpose_row()
         form.addRow("OpenPose folder", self.openpose_row)
         self._form = form
-        corners_row = QWidget(); cr = QHBoxLayout(corners_row); cr.setContentsMargins(0, 0, 0, 0)
-        cr.addWidget(QLabel("H")); cr.addWidget(self.corners_h)
-        cr.addWidget(QLabel("W")); cr.addWidget(self.corners_w); cr.addStretch(1)
-        form.addRow("Board inner corners", corners_row)
-        form.addRow("Square size", self.square)
+        form.addRow("Calibration board", self.board_edit)
+        form.addRow("", self.sep_ext)
+        form.addRow("Extrinsic board", self.ext_board_edit)
 
         save = QPushButton("Save settings")
         save.clicked.connect(self._save)
@@ -418,10 +423,9 @@ class ProjectPage(BasePage):
             frame_rate=self.fps_spin.value(),
             pose2d_backend=self.backend_combo.currentData(),
             openpose_dir=self._openpose_setting(),
-            checkerboard=CheckerboardConfig(
-                corners_nb=[self.corners_h.value(), self.corners_w.value()],
-                square_size=self.square.value(),
-            ),
+            checkerboard=self.board_edit.board(),
+            separate_extrinsic_board=self.sep_ext.isChecked(),
+            extrinsic_board=self.ext_board_edit.board(),
         )
         try:
             proj = Project(root, cfg).create()
@@ -465,10 +469,10 @@ class ProjectPage(BasePage):
         c.frame_rate = self.fps_spin.value()
         c.pose2d_backend = self.backend_combo.currentData()
         c.openpose_dir = self._openpose_setting()
-        c.checkerboard = CheckerboardConfig(
-            corners_nb=[self.corners_h.value(), self.corners_w.value()],
-            square_size=self.square.value(),
-        )
+        # keep the world-frame options (invert_z, origin_square) of the existing boards
+        c.checkerboard = self.board_edit.board(c.checkerboard)
+        c.separate_extrinsic_board = self.sep_ext.isChecked()
+        c.extrinsic_board = self.ext_board_edit.board(c.extrinsic_board)
         proj.save()
         generate_config(proj)
         self._remember_openpose(c.openpose_dir)
@@ -489,9 +493,10 @@ class ProjectPage(BasePage):
         i = self.backend_combo.findData(c.pose2d_backend)
         if i >= 0:
             self.backend_combo.setCurrentIndex(i)
-        self.corners_h.setValue(int(c.checkerboard.corners_nb[0]))
-        self.corners_w.setValue(int(c.checkerboard.corners_nb[1]))
-        self.square.setValue(float(c.checkerboard.square_size))
+        self.board_edit.set_board(c.checkerboard)
+        self.sep_ext.setChecked(bool(c.separate_extrinsic_board))
+        self.ext_board_edit.set_board(c.extrinsic_board)
+        self.ext_board_edit.setVisible(bool(c.separate_extrinsic_board))
         self.status.setText(f"Open: {project.root}")
 
     def shutdown(self) -> None:

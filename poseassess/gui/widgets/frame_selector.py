@@ -88,8 +88,10 @@ class FrameSelector(QWidget):
         self._out_dir: Optional[Path] = None
 
     # ---- public API ------------------------------------------------------- #
-    def set_board(self, corners_nb: Optional[Sequence[int]]) -> None:
-        """Set inner-corner grid [rows, cols] for the detection overlay."""
+    def set_board(self, corners_nb: Optional[Sequence[int]], board=None) -> None:
+        """Set inner-corner grid [rows, cols] for the detection overlay; `board` (a
+        `CheckerboardConfig`) switches the overlay to ChArUco detection when it is one."""
+        self._charuco = board if board is not None and getattr(board, "is_charuco", False) else None
         if corners_nb:
             self._board = (int(corners_nb[0]), int(corners_nb[1]))
         else:
@@ -166,6 +168,18 @@ class FrameSelector(QWidget):
 
         rows, cols = self._board
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if getattr(self, "_charuco", None) is not None:
+            from poseassess.core.calibration.charuco import detect_charuco
+            det = detect_charuco(gray, self._charuco)
+            n = 0 if det.ids is None else len(det.ids)
+            if n:
+                cv2.aruco.drawDetectedCornersCharuco(
+                    frame, det.points.reshape(-1, 1, 2).astype(np.float32),
+                    det.ids.reshape(-1, 1).astype(np.int32), (0, 255, 0))
+            ok = det.ok
+            self.detect_status.setText(f"{'✅' if ok else '❌'} ChArUco {n}/{det.n_total} corners")
+            self.detect_status.setStyleSheet("color:#3ad35a;" if ok else "color:#e06c6c;")
+            return frame
         found, corners = cv2.findChessboardCorners(
             gray, (cols, rows),
             flags=cv2.CALIB_CB_ADAPTIVE_THRESH + cv2.CALIB_CB_NORMALIZE_IMAGE)

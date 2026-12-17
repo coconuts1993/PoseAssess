@@ -53,8 +53,44 @@ class CheckerboardConfig:
     # the origin on one camera, then used to place the origin automatically on
     # the others (works for boards with one odd and one even corner count).
     origin_square: str = ""
-    # Calibration target: "checkerboard" (default) or "charuco" (planned).
+    # Calibration target: "checkerboard" (default) or "charuco".
     board_type: str = "checkerboard"
+    # ChArUco only. The board has (corners_nb[1] + 1) x (corners_nb[0] + 1) squares
+    # (columns x rows, as printed: OpenCV CharucoBoard((cols, rows), ...)).
+    # `marker_size` in mm, 0 = 0.75 x square_size; `aruco_dict` an OpenCV predefined
+    # dictionary name; `id_offset` = id of the first marker (several boards from one
+    # dictionary). The ChArUco corner ids fix the origin (corner 0) and the axes in every
+    # camera, so no origin has to be confirmed by hand.
+    marker_size: float = 0.0
+    aruco_dict: str = "DICT_4X4_50"
+    id_offset: int = 0
+
+    @property
+    def is_charuco(self) -> bool:
+        return str(self.board_type).lower() == "charuco"
+
+    @property
+    def squares(self) -> tuple[int, int]:
+        """(columns, rows) of squares of a ChArUco board."""
+        return int(self.corners_nb[1]) + 1, int(self.corners_nb[0]) + 1
+
+    @property
+    def marker_mm(self) -> float:
+        return float(self.marker_size) if self.marker_size > 0 else 0.75 * float(self.square_size)
+
+    @classmethod
+    def from_dict(cls, cb: dict, default: "CheckerboardConfig | None" = None) -> "CheckerboardConfig":
+        base = default or cls()
+        return cls(
+            corners_nb=list(cb.get("corners_nb", base.corners_nb)),
+            square_size=float(cb.get("square_size", base.square_size)),
+            invert_z=bool(cb.get("invert_z", base.invert_z)),
+            origin_square=str(cb.get("origin_square", base.origin_square)),
+            board_type=str(cb.get("board_type", base.board_type)),
+            marker_size=float(cb.get("marker_size", base.marker_size)),
+            aruco_dict=str(cb.get("aruco_dict", base.aruco_dict)),
+            id_offset=int(cb.get("id_offset", base.id_offset)),
+        )
 
 
 @dataclass
@@ -77,6 +113,20 @@ class ProjectConfig:
     pose_model: str = "BODY_25B"
 
     checkerboard: CheckerboardConfig = field(default_factory=CheckerboardConfig)
+    # Optional second board for the extrinsic (scene) calibration, e.g. a small ChArUco
+    # for the intrinsics and a large one on the floor for the extrinsics. Used only when
+    # `separate_extrinsic_board`; otherwise `checkerboard` serves both steps.
+    separate_extrinsic_board: bool = False
+    extrinsic_board: CheckerboardConfig = field(default_factory=CheckerboardConfig)
+
+    def extrinsic_cb(self) -> CheckerboardConfig:
+        """The board of the extrinsic step. The world-frame options (`invert_z`,
+        `origin_square`) always live on `checkerboard`."""
+        if not self.separate_extrinsic_board:
+            return self.checkerboard
+        eb = self.extrinsic_board
+        eb.invert_z = self.checkerboard.invert_z
+        return eb
 
     # Optional external tool paths (filled in by the user in settings).
     openpose_dir: str = ""         # folder containing OpenPoseDemo.exe
@@ -91,15 +141,12 @@ class ProjectConfig:
     def from_dict(cls, d: dict) -> "ProjectConfig":
         d = dict(d)
         cb = d.pop("checkerboard", None)
+        eb = d.pop("extrinsic_board", None)
         cfg = cls(**{k: v for k, v in d.items() if k in cls.__dataclass_fields__})
         if isinstance(cb, dict):
-            cfg.checkerboard = CheckerboardConfig(
-                corners_nb=cb.get("corners_nb", [4, 3]),
-                square_size=cb.get("square_size", 135.0),
-                invert_z=bool(cb.get("invert_z", False)),
-                origin_square=str(cb.get("origin_square", "")),
-                board_type=str(cb.get("board_type", "checkerboard")),
-            )
+            cfg.checkerboard = CheckerboardConfig.from_dict(cb)
+        if isinstance(eb, dict):
+            cfg.extrinsic_board = CheckerboardConfig.from_dict(eb)
         return cfg
 
 

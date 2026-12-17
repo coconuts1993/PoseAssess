@@ -102,8 +102,9 @@ class _ExtractWorker(QObject):
     log = Signal(str)
     done = Signal(int)
 
-    def __init__(self, video_path, out_dir, corners_nb, max_frames=20, step=15):
+    def __init__(self, video_path, out_dir, corners_nb, max_frames=20, step=15, board=None):
         super().__init__()
+        self.board = board
         self.video_path = video_path
         self.out_dir = out_dir
         self.corners_nb = corners_nb
@@ -115,7 +116,8 @@ class _ExtractWorker(QObject):
             from poseassess.core.calibration import auto_extract_intrinsic_frames
             saved = auto_extract_intrinsic_frames(
                 self.video_path, self.out_dir, self.corners_nb,
-                max_frames=self.max_frames, step=self.step, progress=self.log.emit)
+                max_frames=self.max_frames, step=self.step, progress=self.log.emit,
+                board=self.board)
             self.done.emit(len(saved))
         except Exception as e:  # noqa: BLE001
             self.log.emit(f"extract failed: {type(e).__name__}: {e}")
@@ -265,6 +267,9 @@ class CalibrationPage(BasePage):
         rotrow.addWidget(rot_cw)
         rotrow.addWidget(rot_ccw)
         lv.addLayout(rotrow)
+        # order / origin tools of the plain checkerboard; a ChArUco board's corner ids fix
+        # the order and the origin, so these are disabled for it
+        self._grid_only_buttons = [ok_origin, set_origin, four, rev, rot_cw, rot_ccw]
         self.snap_chk = QCheckBox("Snap clicks to corner (sub-pixel)")
         self.snap_chk.setChecked(False)
         self.snap_chk.setToolTip("Optional: refine a click to the exact nearby "
@@ -406,6 +411,27 @@ class CalibrationPage(BasePage):
                 return None, f"cam{i:02d}: missing extrinsic frame or corners"
             frames.append(jpg)
             corners.append(np.asarray(load_clicked_points(js), float))
+            from poseassess.core.calibration.extrinsic import load_clicked_ids
+            ids_all = getattr(self, "_verify_ids_tmp", None)
+            if i == 1:
+                self._verify_ids_tmp = ids_all = []
+            ids_all.append(load_clicked_ids(js))
+        if proj.config.extrinsic_cb().is_charuco:
+            # ChArUco: triangulate the corners every camera saw (matched by id)
+            ids_all = self._verify_ids_tmp
+            if any(x is None for x in ids_all):
+                return None, "corners without ChArUco ids - run Auto-detect again"
+            common = set(ids_all[0].tolist())
+            for x in ids_all[1:]:
+                common &= set(x.tolist())
+            common = sorted(common)
+            if len(common) < 4:
+                return None, f"only {len(common)} ChArUco corners seen by every camera"
+            sub = []
+            for c, x in zip(corners, ids_all):
+                m = {int(k): n for n, k in enumerate(x)}
+                sub.append(c[[m[k] for k in common]])
+            return (frames, sub), None
         # all cameras must have the same number of corners to triangulate
         if len({len(c) for c in corners}) != 1:
             return None, "cameras have different corner counts — re-mark consistently"
@@ -445,11 +471,18 @@ class CalibrationPage(BasePage):
         # resolved. The CUBE itself is drawn straight from Calib.toml regardless.
         rep, corners = None, None
         gathered, err = self._verify_gather()
-        if gathered is not None and len(gathered[1]) == len(cams):
+        if gathered is not None and len(gathered[1]) == len(cams)                 and proj.config.extrinsic_cb().is_charuco:
+            try:
+                # ids already put every camera in the same order: no alignment needed
+                corners = gathered[1]
+                rep = consistency_report(cams, corners)
+            except Exception:  # noqa: BLE001
+                rep, corners = None, None
+        elif gathered is not None and len(gathered[1]) == len(cams):
             try:
                 from types import SimpleNamespace
                 from poseassess.core.calibration.extrinsic import align_extrinsics
-                cbn = proj.config.checkerboard
+                cbn = proj.config.extrinsic_cb()
                 intr = {i + 1: SimpleNamespace(K=cams[i]["K"], dist=cams[i]["dist"])
                         for i in range(len(cams))}
                 _extr, aligned = align_extrinsics(
@@ -501,7 +534,7 @@ class CalibrationPage(BasePage):
         # K/dist/R/T from Calib.toml. A pure function of the calibration file — it
         # updates whenever Calib.toml changes, nothing cached.
         if self.verify_cube.isChecked():
-            sq_mm = self.state.project.config.checkerboard.square_size
+            sq_mm = self.state.project.config.extrinsic_cb().square_size
             sq = sq_mm / 1000.0 if world_unit_scale(self._verify_cams) == "m" else sq_mm
             img = draw_overlay(img, cam, square_size_world=sq, n_squares=20, draw_cube=True)
         rep = self._verify_report_data
@@ -569,7 +602,12 @@ class CalibrationPage(BasePage):
         p = self.state.project
         if not p:
             return 0
-        r, c = p.config.checkerboard.corners_nb
+        r, c = p.config.extrinsic_cb().corners_nb
+        if p.config.extrinsic_cb().is_charuco:
+            # partial ChArUco boards are fine: expect what was detected
+            ids = getattr(self, "_charuco_ids", {}).get(self.corner_cam.currentIndex() + 1)
+            if ids is not None:
+                return len(ids)
         return int(r) * int(c)
 
     # ================= project change ====================================== #
@@ -582,7 +620,8 @@ class CalibrationPage(BasePage):
                 self.cam_combo.addItem(project.cam_name(i))
                 self.corner_cam.addItem(project.cam_name(i))
                 self.verify_cam.addItem(project.cam_name(i))
-            self.selector.set_board(project.config.checkerboard.corners_nb)
+            self.selector.set_board(project.config.checkerboard.corners_nb,
+                                    board=project.config.checkerboard)
             self.invert_z_chk.blockSignals(True)
             self.invert_z_chk.setChecked(
                 getattr(project.config.checkerboard, "invert_z", False))
@@ -603,7 +642,8 @@ class CalibrationPage(BasePage):
         cam = self._cur_cam_frames()
         folder = self._cam_folder(cam)
         self.selector.set_output_dir(folder)
-        self.selector.set_board(proj.config.checkerboard.corners_nb)
+        b = proj.config.checkerboard if self._is_intrinsic() else proj.config.extrinsic_cb()
+        self.selector.set_board(b.corners_nb, board=b)
         vid = self._find_video(folder)
         mode = "intrinsic" if self._is_intrinsic() else "extrinsic"
         if vid:
@@ -639,7 +679,8 @@ class CalibrationPage(BasePage):
         self.auto_extract_btn.setEnabled(False)
         self.info.setText(f"scanning {video.name} for board frames…")
         self._ex_worker = _ExtractWorker(
-            video, intr_dir, proj.config.checkerboard.corners_nb, max_frames=20, step=15)
+            video, intr_dir, proj.config.checkerboard.corners_nb, max_frames=20, step=15,
+            board=proj.config.checkerboard)
         self._ex_worker.log.connect(lambda m: self.info.setText(m))
         self._ex_worker.done.connect(self._on_extract_done)
         self._ex_thread = QThread()
@@ -689,6 +730,13 @@ class CalibrationPage(BasePage):
         if not proj or self.corner_cam.count() == 0:
             return
         cam = self.corner_cam.currentIndex() + 1
+        charuco = proj.config.extrinsic_cb().is_charuco
+        for b in getattr(self, "_grid_only_buttons", []):
+            if b.property("tip0") is None:
+                b.setProperty("tip0", b.toolTip())
+            b.setEnabled(not charuco)
+            b.setToolTip("Not needed with a ChArUco board (corner ids fix the origin)."
+                         if charuco else b.property("tip0"))
         folder = proj.extrinsic_cam_dir(cam)
         jpgs = sorted(folder.glob("*.jpg"))
         if not jpgs:
@@ -696,15 +744,27 @@ class CalibrationPage(BasePage):
             self.corner_count.setText("no captured extrinsic frame — capture one first")
             return
         self.picker.load_image(jpgs[0])
-        self.picker.set_grid_shape(proj.config.checkerboard.corners_nb)
+        self.picker.set_grid_shape(proj.config.extrinsic_cb().corners_nb)
         # if points already saved, show them
         pts_file = proj.extrinsic_points_file(cam)
         self.auto_status.setText("")
         if pts_file.exists():
             from poseassess.core.calibration import load_clicked_points
             from poseassess.core.calibration.extrinsic import load_points_meta
+            from poseassess.core.calibration.extrinsic import load_clicked_ids
             self.picker.set_points([tuple(p) for p in load_clicked_points(pts_file)])
+            ids = load_clicked_ids(pts_file)
+            self._charuco_ids = getattr(self, "_charuco_ids", {})
+            self._charuco_ids[cam] = ids
             meta = load_points_meta(pts_file)
+            if ids is not None:
+                self._corner_meta[cam] = meta
+                self._set_auto_status(
+                    f"ChArUco: {len(ids)} corners with ids; origin = corner id 0 "
+                    f"({'GREEN dot' if 0 in set(ids.tolist()) else 'outside this view'}) - "
+                    "same corner in every camera, nothing to confirm.", "ok")
+                self._on_points_changed(len(self.picker.points()))
+                return
             if cam not in self._corner_meta:
                 # corners saved before this feature (no meta) were placed by hand
                 # with the origin chosen deliberately: treat them as confirmed.
@@ -732,6 +792,14 @@ class CalibrationPage(BasePage):
             return
         from poseassess.core.calibration.orchestrator import auto_detect_extrinsic_corners
         cam = self._cur_corner_cam()
+        if proj.config.extrinsic_cb().is_charuco:
+            r = auto_detect_extrinsic_corners(proj, cam, save=True)
+            if not r.ok:
+                self._set_auto_status(r.message, "bad")
+                return
+            self._load_corner_image()
+            self._set_auto_status(r.message + " - saved.", "ok")
+            return
         r = auto_detect_extrinsic_corners(proj, cam, save=False)
         if not r.ok:
             self._set_auto_status(r.message, "bad")
@@ -742,7 +810,7 @@ class CalibrationPage(BasePage):
                 "rest is filled in.")
             return
         self.picker.set_points([tuple(p) for p in r.points])
-        self.picker.set_grid_shape(proj.config.checkerboard.corners_nb)
+        self.picker.set_grid_shape(proj.config.extrinsic_cb().corners_nb)
         self._corner_meta[cam] = {"source": "auto", "method": r.method,
                                   "frames_used": r.frames_used,
                                   "origin_confirmed": False}
@@ -770,12 +838,21 @@ class CalibrationPage(BasePage):
         proj = self.state.project
         found = [r for r in results if r.ok]
         missing = [proj.cam_name(r.camera_index) for r in results if not r.ok]
+        charuco = proj.config.extrinsic_cb().is_charuco
         for r in found:
             self._corner_meta[r.camera_index] = {"source": "auto", "method": r.method,
                                                  "frames_used": r.frames_used,
-                                                 "origin_confirmed": False}
+                                                 "origin_confirmed": charuco}
         self._load_corner_image()
         msg = f"Board found on {len(found)}/{len(results)} cameras."
+        if charuco:
+            if missing:
+                msg += ("\nNot found: " + ", ".join(missing) + " - bring the board closer / "
+                        "check the board settings, record the extrinsic video again.")
+            msg += ("\n\nChArUco: the corners are saved with their ids and the origin is "
+                    "corner id 0 in every camera. Next: ▶ Run calibration.")
+            QMessageBox.information(self, "Auto-detect", msg)
+            return
         if missing:
             msg += "\nNot found: " + ", ".join(missing) + " — use 4-corner mode there."
         msg += ("\n\nNow go through the cameras: check the GREEN origin, click "
@@ -802,8 +879,10 @@ class CalibrationPage(BasePage):
             return
         import numpy as np
         from poseassess.core.calibration.origin import corner_square_colour
+        if proj.config.extrinsic_cb().is_charuco:
+            return
         colour, contrast = corner_square_colour(gray, np.asarray(pts, float),
-                                                proj.config.checkerboard.corners_nb)
+                                                proj.config.extrinsic_cb().corners_nb)
         cb = proj.config.checkerboard
         if colour and contrast >= 0.08 and cb.origin_square != colour:
             cb.origin_square = colour
@@ -834,7 +913,7 @@ class CalibrationPage(BasePage):
             return
         import numpy as np
         from poseassess.core.calibration.origin import reorder_to_corner, z_up
-        nb = proj.config.checkerboard.corners_nb
+        nb = proj.config.extrinsic_cb().corners_nb
         pts, _ = reorder_to_corner(np.asarray(self.picker.points(), float), nb, (x, y))
         self.picker.set_points([tuple(p) for p in pts])
         self.picker.set_grid_shape(nb)
@@ -852,7 +931,11 @@ class CalibrationPage(BasePage):
             return
         from poseassess.core.calibration.board_detect import corners_from_outer4
         from poseassess.core.calibration.origin import canonicalize
-        cb = proj.config.checkerboard
+        cb = proj.config.extrinsic_cb()
+        if cb.is_charuco:
+            QMessageBox.information(self, "4-corner mode",
+                                    "Not needed for a ChArUco board: use Auto-detect.")
+            return
         try:
             pts = corners_from_outer4(gray, cb.corners_nb, clicks)
         except Exception as e:  # noqa: BLE001
@@ -872,7 +955,7 @@ class CalibrationPage(BasePage):
         if proj:
             # (re)assert the grid shape from the board config before rotating
             if not hasattr(self.picker, "_grid_rows"):
-                self.picker.set_grid_shape(proj.config.checkerboard.corners_nb)
+                self.picker.set_grid_shape(proj.config.extrinsic_cb().corners_nb)
         if not self.picker.rotate_90(clockwise):
             QMessageBox.information(
                 self, "Rotate 90°",
@@ -888,6 +971,23 @@ class CalibrationPage(BasePage):
             return
         cam = self.corner_cam.currentIndex() + 1
         pts = self.picker.points()
+        if proj.config.extrinsic_cb().is_charuco:
+            ids = getattr(self, "_charuco_ids", {}).get(cam)
+            if ids is None or len(ids) != len(pts):
+                QMessageBox.warning(self, "Save corners",
+                                    "ChArUco corners need their ids: run Auto-detect "
+                                    "(points cannot be added or removed by hand).")
+                return
+            import datetime
+            meta = dict(self._corner_meta.get(cam) or {})
+            meta.update(source="adjusted" if self.picker.user_edited else meta.get("source", "auto"),
+                        origin_confirmed=True, reviewed=True,
+                        saved_at=datetime.datetime.now().isoformat(timespec="seconds"))
+            save_clicked_points(proj.extrinsic_points_file(cam), pts, meta=meta, ids=ids)
+            self.picker.user_edited = False
+            self.calib_log.appendPlainText(
+                f"saved {len(pts)} ChArUco corners for {proj.cam_name(cam)}")
+            return
         expected = self._expected_corners()
         if len(pts) != expected:
             QMessageBox.warning(

@@ -135,3 +135,70 @@ def assess(
     if planarity is not None:
         overall.append(level_for("planarity_mm", planarity))
     return QualityReport(cams_q, spacing_pct, planarity, _worst(overall))
+
+
+def assess_charuco(
+    intr_by_cam: dict,
+    corners_by_cam: dict,
+    ids_by_cam: dict,
+    extrinsics: Sequence,
+    board,
+    square_m: float,
+    invert_z: bool = False,
+) -> QualityReport:
+    """`assess` for a ChArUco extrinsic board: each camera's own fit uses its own corner
+    ids; the multi-view / square-size / flatness checks use the corners every camera saw."""
+    from .charuco import world_points
+    from .extrinsic import _solve_pose
+    from ..calib_check import consistency_report
+
+    cams_q: list[CameraQuality] = []
+    cams_dicts, idx = [], []
+    for res in extrinsics:
+        i = res.camera_index
+        K = np.asarray(intr_by_cam[i].K, np.float64)
+        dist = np.asarray(intr_by_cam[i].dist, np.float64).reshape(1, -1)
+        pts = np.asarray(corners_by_cam[i], np.float64).reshape(-1, 2)
+        objp = world_points(board, ids_by_cam[i], square_m, invert_z=invert_z)
+        sol = _solve_pose(objp, pts, K, dist)
+        q = CameraQuality(i, float(sol[2]) if sol is not None else float("inf"))
+        q.level = level_for("own_px", q.own_px)
+        if q.level != "green":
+            q.reasons.append(f"own reprojection {q.own_px:.2f}px")
+        cams_q.append(q)
+        cams_dicts.append({"K": K, "dist": dist,
+                           "rvec": np.asarray(res.rvec, np.float64).reshape(3, 1),
+                           "tvec": np.asarray(res.T, np.float64).reshape(3, 1)})
+        idx.append(i)
+
+    spacing_pct = planarity = None
+    common = None
+    for i in idx:
+        s = set(np.asarray(ids_by_cam[i], int).tolist())
+        common = s if common is None else common & s
+    common = sorted(common or [])
+    if len(cams_dicts) >= 2 and len(common) >= 4:
+        sub = []
+        for i in idx:
+            m = {int(k): n for n, k in enumerate(ids_by_cam[i])}
+            sub.append(np.asarray(corners_by_cam[i], float)[[m[k] for k in common]])
+        try:
+            rep = consistency_report(cams_dicts, sub)
+        except Exception:  # noqa: BLE001
+            rep = None
+        if rep is not None:
+            spacing_pct = abs(rep["spacing_mm"] - square_m * 1000.0) / (square_m * 1000.0) * 100.0
+            planarity = rep["planarity_mm"]
+            for q, mv in zip(cams_q, rep["per_cam_px"]):
+                q.multiview_px = float(mv)
+                lv = level_for("own_px", q.multiview_px)
+                if LEVELS.index(lv) > LEVELS.index(q.level):
+                    q.level = lv
+                if lv != "green":
+                    q.reasons.append(f"multi-view reprojection {q.multiview_px:.2f}px")
+    overall = [q.level for q in cams_q]
+    if spacing_pct is not None:
+        overall.append(level_for("spacing_pct", spacing_pct))
+    if planarity is not None:
+        overall.append(level_for("planarity_mm", planarity))
+    return QualityReport(cams_q, spacing_pct, planarity, _worst(overall))
