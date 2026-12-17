@@ -11,3 +11,8 @@ __pycache__/
 *.pt
 *.task
 *.zip
+
+# one-click installer (deploy/install_poseassess.bat)
+.venv/
+.tools/
+install.log
