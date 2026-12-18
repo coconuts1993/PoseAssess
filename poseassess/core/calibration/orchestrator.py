@@ -385,9 +385,10 @@ def auto_detect_extrinsic_corners(project, camera_index: int,
 
 def _auto_detect_charuco(project, camera_index: int, eb, frames, save: bool,
                          max_frames: int = 60) -> AutoCornersResult:
-    """ChArUco corners of the static extrinsic board, median-fused over the frames. The
-    origin is corner id 0 by construction, so it is marked confirmed."""
-    from .charuco import detect_charuco, fuse_static, n_corners
+    """ChArUco corners of the static extrinsic board, aligned to the printed board in every
+    frame (`charuco.align_detection`) and median-fused over the frames. The origin is corner
+    id 0 by construction, so it is marked confirmed."""
+    from .charuco import align_detection, detect_charuco, fuse_static, n_corners
 
     dets, tried = [], 0
     for im in frames:
@@ -396,7 +397,7 @@ def _auto_detect_charuco(project, camera_index: int, eb, frames, save: bool,
         tried += 1
         d = detect_charuco(im, eb)
         if d.ok:
-            dets.append(d)
+            dets.append(align_detection(im, d, eb))
     pts, ids, spread = fuse_static(dets)
     res = AutoCornersResult(camera_index, pts is not None, method="charuco",
                             frames_used=len(dets), frames_tried=tried, spread_px=spread)
@@ -409,11 +410,14 @@ def _auto_detect_charuco(project, camera_index: int, eb, frames, save: bool,
     res.origin_confident = True
     res.origin_reason = "ChArUco corner id 0"
     has0 = bool((ids == 0).any())
-    res.message = (f"{len(ids)}/{total} ChArUco corners, found in {len(dets)}/{tried} frames; "
+    aligned = sum(d.method.endswith("+aligned") for d in dets)
+    res.message = (f"{len(ids)}/{total} ChArUco corners, found in {len(dets)}/{tried} frames "
+                   f"(aligned to the board pattern in {aligned}); "
                    f"origin = corner id 0" + ("" if has0 else " (outside this view - fine)"))
     if save:
         save_clicked_points(project.extrinsic_points_file(camera_index), pts, ids=ids, meta={
             "source": "auto", "method": "charuco", "frames_used": int(len(dets)),
+            "frames_aligned": int(aligned),
             "spread_px": round(float(spread), 3), "origin_confident": True,
             "origin_confirmed": True, "reviewed": True,
         })

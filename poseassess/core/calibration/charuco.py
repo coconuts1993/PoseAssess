@@ -38,6 +38,8 @@ MIN_INTRINSIC = 6
 # blurred for the filled-in corners to be trusted (measured on synthetic views: every grid
 # within 1 px scored >= 0.42, every grid off by more scored <= 0.27)
 MATCH_MIN = 0.35
+# align_detection: minimum ECC correlation of the aligned board with the image
+ALIGN_MIN_RHO = 0.7
 
 
 @dataclass
@@ -430,3 +432,60 @@ def grid_from_clicks(img: np.ndarray, cb, clicks, max_px_per_square: int = 40):
     score, H = best
     pts = cv2.perspectiveTransform(board_px.reshape(-1, 1, 2), H).reshape(-1, 2)
     return pts, float(score)
+
+
+def align_detection(img: np.ndarray, det: CharucoDetection, cb,
+                    max_px_per_square: int = 40) -> CharucoDetection:
+    """Re-place the detected corners of a STATIC board view (extrinsics) by aligning the
+    whole printed board to the image.
+
+    The detector places each corner by itself, and in small or oblique views the markers
+    (1/8 square from every corner) pull some corners 1.5-3.5 px off: on 55 synthetic floor
+    views 23 had a corner more than 1 px off. A homography from the detected corners,
+    refined with ECC over the rendered board (squares and markers), puts every corner within
+    0.6 px on the same views, also with a wide lens's barrel distortion (k1 = -0.28; a board
+    covers too little of the image for the distortion to leave the homography). Returns the
+    detection unchanged when it has fewer than 4 corners, they lie on one line, ECC does not
+    converge, matches the pattern badly (ECC correlation below `ALIGN_MIN_RHO`) or disagrees
+    with the detection (median > max(1.5 px, 1/4 square)). Not for intrinsics: there the
+    corners must keep the lens distortion.
+    """
+    import cv2
+    if det.ids is None or len(det.ids) < 4:
+        return det
+    gray = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    cols, rows = cb.squares
+    per_row = cols - 1
+    ids = np.asarray(det.ids, int)
+    pts = np.asarray(det.points, np.float64)
+    gx, gy = ids % per_row + 1, ids // per_row + 1
+    steps = [np.linalg.norm(pts[a] - pts[b]) for a in range(len(ids)) for b in range(a + 1, len(ids))
+             if abs(gx[a] - gx[b]) + abs(gy[a] - gy[b]) == 1]
+    if not steps:
+        return det
+    spacing = float(np.median(steps))
+    s = int(np.clip(round(spacing), 10, max_px_per_square))
+    board_px = np.stack([gx * s - 0.5, gy * s - 0.5], 1).astype(np.float64)
+    if np.linalg.matrix_rank(np.column_stack([board_px, np.ones(len(ids))])) < 3:
+        return det                                    # corners on one line: no homography
+    H0, _ = cv2.findHomography(board_px, pts, cv2.RANSAC, max(1.0, 0.1 * spacing))
+    if H0 is None:
+        return det
+    ref = make_board(cb).generateImage((cols * s, rows * s), marginSize=0,
+                                       borderBits=1).astype(np.float32)
+    crit = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-5)
+    try:
+        rho, H = cv2.findTransformECC(ref, gray.astype(np.float32), H0.astype(np.float32),
+                                      cv2.MOTION_HOMOGRAPHY, crit, None, 3)
+    except cv2.error:
+        return det
+    aligned = cv2.perspectiveTransform(board_px.reshape(-1, 1, 2),
+                                       H.astype(np.float64)).reshape(-1, 2)
+    # A wrong alignment matches the pattern badly: on synthetic views every alignment that
+    # helped had an ECC correlation >= 0.8, the two that made a view worse 0.26 and 0.46.
+    # The detection itself may be 2-3 px off on most corners of a small board, so it only
+    # has to agree loosely.
+    if (rho < ALIGN_MIN_RHO
+            or np.median(np.linalg.norm(aligned - pts, axis=1)) > max(1.5, 0.25 * spacing)):
+        return det
+    return CharucoDetection(aligned, det.ids, det.n_total, det.method + "+aligned")
