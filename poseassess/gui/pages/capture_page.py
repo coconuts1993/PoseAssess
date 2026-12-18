@@ -95,7 +95,17 @@ camera found (virtual cameras such as OBS or NDI are marked and never used).
 <b>Use found cameras</b> gives every project camera one of them; a camera keeps its device when
 it already uses one that was found (so it stays the calibrated camera). When more cameras are
 found than the project has, it offers to set the project to that many cameras (calibrate all of
-them on 2. Calibration then). Click <b>▶ Open cameras</b> afterwards.</p>
+them on 2. Calibration then). Click <b>▶ Open cameras</b> afterwards. Besides a device index,
+a source can be <code>dshow:0</code> / <code>msmf:0</code> (force that Windows camera API),
+<code>name:&lt;camera name&gt;</code> (the same camera whatever USB port it is on),
+<code>rtsp://…</code> (IP camera) or <code>http://&lt;phone IP&gt;:8080/video</code> (a phone
+with IP Webcam or DroidCam); network cameras reconnect after a dropout.</p>
+<p><b>Time code.</b> With <b>Time code in the videos</b> every recorded frame carries its
+capture time in the bottom-left corner (text, and a strip that
+<code>python -m poseassess.core.capture.timecode decode / compare</code> reads back), which
+makes syncing with other cameras or PCs easier (synchronize the PCs' clocks first). Every take
+is saved in <code>wii/recordings/&lt;date_time&gt;_&lt;subject&gt;/</code> with per-frame
+timestamps and <code>session.json</code>. Turn the time code off for calibration videos.</p>
 <p><b>Auto record.</b> <i>Timer</i>: <b>▶ Start auto record</b> counts down, records one take
 of the set length (or until <b>■ Stop</b>) and exports it like a manual take. <i>Person in
 view</i>: a person detector (the detector of the Fast pose model, on the CPU) watches one camera;
@@ -166,6 +176,19 @@ class _OpenBridge(QObject):
     (daemon) thread to the GUI thread."""
 
     done = Signal(object, object, object)
+
+
+SOURCE_HELP = (
+    "Camera source:\n"
+    "  0, 1, 2 …  device index (USB or built-in camera; DirectShow, then Media Foundation)\n"
+    "  dshow:0 / msmf:0  force DirectShow or Media Foundation\n"
+    "  name:<camera name>  the camera with this name on any USB port; name:<name>#2 for "
+    "the second of two cameras with the same name\n"
+    "  rtsp://user:password@<ip>:554/…  IP camera (reconnects after a dropout)\n"
+    "  http://<phone ip>:8080/video  phone with IP Webcam (Android) or DroidCam, same Wi-Fi\n"
+    "  a video file  loops, for testing\n"
+    "Network cameras are stamped when a frame arrives (network delay included): for fast "
+    "movements USB cameras are more accurate.")
 
 
 def _parse_source(text: str):
@@ -297,6 +320,17 @@ class CapturePage(BasePage):
             "can then replace the trial videos). Unchecked: record the Wii Balance Board only, "
             "for videos filmed by another system.")
         tf.addWidget(self.chk_record_cams)
+        self.chk_timecode = QCheckBox("Time code in the videos")
+        self.chk_timecode.setChecked(True)
+        self.chk_timecode.setToolTip(
+            "Burn the capture time into every recorded frame, bottom-left: camera, date, time "
+            "to the millisecond and frame number, plus a strip that programs read back "
+            "(python -m poseassess.core.capture.timecode decode <video>, or compare two "
+            "videos). Makes syncing with other cameras or PCs easier. Previews and 3c. Live "
+            "3D are not marked. Turn it off for calibration videos, so the strip does not "
+            "cover board corners in the bottom-left of the picture.")
+        self.chk_timecode.toggled.connect(self._save_settings)
+        tf.addWidget(self.chk_timecode)
         self.b_record = QPushButton("● Record")
         self.b_record.setMinimumHeight(34)
         self.b_record.clicked.connect(self._toggle_record)
@@ -494,7 +528,9 @@ class CapturePage(BasePage):
         v = QVBoxLayout(w)
         self.cam_table = QTableWidget(0, 7)
         self.cam_table.setHorizontalHeaderLabels(
-            ["Camera", "Use", "Source (device index / file)", "", "Resolution", "FPS", "Status"])
+            ["Camera", "Use", "Source (device / name / URL / file)", "", "Resolution", "FPS",
+             "Status"])
+        self.cam_table.horizontalHeaderItem(2).setToolTip(SOURCE_HELP)
         hh = self.cam_table.horizontalHeader()
         for c, width in ((0, 60), (1, 36), (2, 280), (3, 30), (4, 100), (5, 70)):
             hh.setSectionResizeMode(c, QHeaderView.Interactive)
@@ -503,10 +539,16 @@ class CapturePage(BasePage):
         self.cam_table.verticalHeader().setVisible(False)
         self.cam_table.setSelectionMode(QAbstractItemView.NoSelection)
         v.addWidget(self.cam_table, 1)
-        self.scan_label = QLabel("<small>Source: a device index (0 = first camera; use "
-                                 "\"Scan cameras\") or a video file (for testing). Changes are "
-                                 "saved in wii/capture.json and applied by \"▶ Open cameras\"."
-                                 "</small>")
+        self.scan_label = QLabel(
+            "<small>Source: <b>0</b>, <b>1</b>… a USB camera (\"Scan cameras\" lists them; "
+            "DirectShow, Media Foundation when that fails) · <b>dshow:0</b> / <b>msmf:0</b> "
+            "force one of them · <b>name:Logi C270 HD WebCam</b> the camera with that name, "
+            "whatever USB port it is on (<b>#2</b> after the name: the second of two cameras "
+            "with the same name) · <b>rtsp://…</b> an IP camera · <b>http://&lt;phone "
+            "IP&gt;:8080/video</b> a phone with IP Webcam or DroidCam · a video file (for "
+            "testing). Changes are saved in wii/capture.json and applied by \"▶ Open "
+            "cameras\".</small>")
+        self.scan_label.setToolTip(SOURCE_HELP)
         self.scan_label.setWordWrap(True)
         v.addWidget(self.scan_label)
         return w
@@ -618,6 +660,7 @@ class CapturePage(BasePage):
             self.fps_spin.setValue(int(s.output_fps or 0))
             self.latency_spin.setValue(int(round(s.latency_ms or 0)))
             self.chk_keep_raw.setChecked(bool(s.keep_raw))
+            self.chk_timecode.setChecked(bool(getattr(s, "timecode", True)))
             if not self.subject_edit.text():
                 self.subject_edit.setText(s.subject)
             names = sorted(s.cameras)
@@ -760,6 +803,7 @@ class CapturePage(BasePage):
         self._settings.output_fps = self.fps_spin.value() or None
         self._settings.latency_ms = float(self.latency_spin.value())
         self._settings.keep_raw = self.chk_keep_raw.isChecked()
+        self._settings.timecode = self.chk_timecode.isChecked()
         self._settings.subject = self.subject_edit.text().strip()
         self._settings.auto = {
             "mode": self.auto_mode.currentData() or "manual",

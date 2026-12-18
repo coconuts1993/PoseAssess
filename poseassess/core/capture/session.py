@@ -195,8 +195,11 @@ class CaptureSession:
         self._stop_streams([c for c, s in self.streams.items()
                             if c not in wanted or not s.running
                             or self._stream_cfg.get(c) != self._cfg_key(wanted[c])])
-        return {c: CameraStream(c, cs.source, cs.width, cs.height, cs.fps)
-                for c, cs in wanted.items() if c not in self.streams}
+        new = {c: CameraStream(c, cs.source, cs.width, cs.height, cs.fps)
+               for c, cs in wanted.items() if c not in self.streams}
+        for st in new.values():
+            st.timecode = bool(getattr(self.settings, "timecode", True))
+        return new
 
     def finish_open(self, started: dict[str, CameraStream],
                     results: dict[str, str | None]) -> dict[str, str]:
@@ -436,6 +439,9 @@ class CaptureSession:
                         "frame_sizes": sizes,
                         "record_cameras": bool(record_cameras)},
         }
+        # the "Time code in the videos" switch, as it is when the take starts
+        for s in cams:
+            s.timecode = bool(getattr(self.settings, "timecode", True))
         paths = WiiPaths(self.project)
         # A full garbage collection pauses every thread (the Wii reader and the camera threads,
         # whose samples / frames are time-stamped when read) for about 0.1 s in a process as

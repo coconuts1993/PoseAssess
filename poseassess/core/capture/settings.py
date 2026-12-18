@@ -6,9 +6,16 @@
      "keep_raw": true,            # keep camNN.mkv in the recording folder after export
      "subject": "",
      "latency_ms": 0.0,           # camera capture latency, see below
+     "timecode": true,            # burn the capture time into every recorded frame
      "auto": {"mode": "timer", "countdown_s": 5, ...}}   # "Auto record" box, see AUTO_DEFAULTS
 
-``source`` is a device index (int), or a string (URL / video file; a file loops, for tests).
+``source`` is a device index (int), or a string: ``dshow:N`` / ``msmf:N`` (that Windows camera
+API), ``name:<camera name>[#k]``, a stream URL (``rtsp://``, ``http://``) or a video file (it
+loops, for tests); see ``camera.open_capture``.
+
+``timecode``: every recorded frame gets the capture time in its bottom-left corner (readable
+text and a machine-readable strip, ``poseassess.core.capture.timecode``); set on every
+``CameraStream`` (``timecode``) when a take starts. Previews and 3c. Live 3D are not marked.
 
 ``latency_ms``: a frame is stamped when ``cap.read()`` returns, i.e. after exposure, USB
 transfer and driver buffering (USB webcams: typically tens of ms, up to ~100 ms); the Wii
@@ -96,12 +103,13 @@ class CaptureSettings:
     subject: str = ""
     latency_ms: float = 0.0
     auto: dict = field(default_factory=lambda: dict(AUTO_DEFAULTS))
+    timecode: bool = True
 
     def to_dict(self) -> dict:
         return {"cameras": {k: v.to_dict() for k, v in sorted(self.cameras.items())},
                 "output_fps": self.output_fps, "keep_raw": self.keep_raw,
                 "subject": self.subject, "latency_ms": self.latency_ms,
-                "auto": auto_settings(self.auto)}
+                "timecode": bool(self.timecode), "auto": auto_settings(self.auto)}
 
     @classmethod
     def from_dict(cls, d: dict) -> CaptureSettings:
@@ -109,7 +117,7 @@ class CaptureSettings:
         return cls({k: CameraSetting.from_dict(v) for k, v in (d.get("cameras") or {}).items()},
                    None if fps in (None, "", 0) else int(fps), bool(d.get("keep_raw", True)),
                    str(d.get("subject") or ""), _ms(d.get("latency_ms")) or 0.0,
-                   auto_settings(d.get("auto")))
+                   auto_settings(d.get("auto")), bool(d.get("timecode", True)))
 
     def latency_s(self, cams) -> dict[str, float]:
         """``{cam: capture latency in s}`` for the export (camera override, else global)."""
@@ -152,6 +160,7 @@ def load_capture_settings(project) -> CaptureSettings:
     s.output_fps, s.keep_raw, s.subject = loaded.output_fps, loaded.keep_raw, loaded.subject
     s.latency_ms = loaded.latency_ms
     s.auto = loaded.auto
+    s.timecode = loaded.timecode
     return s
 
 
