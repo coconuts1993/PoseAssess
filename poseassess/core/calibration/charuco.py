@@ -34,6 +34,10 @@ import numpy as np
 # view needs MIN_INTRINSIC corners that are not all on one line.
 MIN_CORNERS = 4
 MIN_INTRINSIC = 6
+# 4-corner mode: below this correlation with the printed board the view is too small or
+# blurred for the filled-in corners to be trusted (measured on synthetic views: every grid
+# within 1 px scored >= 0.42, every grid off by more scored <= 0.27)
+MATCH_MIN = 0.35
 
 
 @dataclass
@@ -349,3 +353,80 @@ def ids_from_grid(img: np.ndarray, grid_pts: np.ndarray, cb, px_per_square: int 
             best = j
     ids = np.arange(nrow * per_row, dtype=np.int32)
     return cands[best].reshape(-1, 2).copy(), ids, scores[best], margin
+
+
+def _board_ncc(gray: np.ndarray, H: np.ndarray, ref: np.ndarray, border: int) -> float:
+    """Normalised correlation of the image, warped onto the board by H (board -> image),
+    with the rendered board `ref`; the outer `border` pixels and pixels outside the image
+    are left out."""
+    import cv2
+    size = (ref.shape[1], ref.shape[0])
+    warped = cv2.warpPerspective(gray, H, size, flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP)
+    inside = cv2.warpPerspective(np.full(gray.shape[:2], 255, np.uint8), H, size,
+                                 flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP) > 0
+    if border > 0:
+        inside[:border] = inside[-border:] = False
+        inside[:, :border] = inside[:, -border:] = False
+    a = warped[inside].astype(np.float64)
+    b = ref[inside].astype(np.float64)
+    if a.size < 50:
+        return -1.0
+    a -= a.mean()
+    b -= b.mean()
+    return float(a @ b / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-9))
+
+
+def grid_from_clicks(img: np.ndarray, cb, clicks, max_px_per_square: int = 40):
+    """Full inner-corner grid of a ChArUco board from 4 clicks on its outermost inner corners
+    (4-corner mode), for boards whose markers the detector cannot read.
+
+    The 4 clicks (any order) give a homography printed board -> image up to the 4 rotations
+    of the board (a printed face is never seen mirrored). For each rotation the board,
+    rendered at about the image's pixels per square, is aligned to the image with ECC
+    (`cv2.findTransformECC`, homography), which uses the whole pattern instead of snapping
+    single corners: the markers sit only 1/8 square from every corner and pull a saddle-point
+    refinement off the corner in small or oblique views (`board_detect.corners_from_outer4`
+    was off by more than 1 px on 62 % of 144 synthetic views, this on 15 %: small or very
+    oblique boards, all scoring below `MATCH_MIN`). An alignment that drifts away from the
+    clicks falls back to the clicks. The rotation that correlates best with the image wins.
+
+    Returns (points, score): the (rows-1) x (cols-1) corners, row-major in the winning
+    rotation - number them with `ids_from_grid` - and that rotation's correlation with the
+    board (below `MATCH_MIN` the corners are not reliable).
+    """
+    import cv2
+    gray = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    cols, rows = cb.squares
+    per_row, nrow = cols - 1, rows - 1
+    q = np.asarray(clicks, np.float64).reshape(4, 2)
+    ctr = q.mean(0)
+    q = q[np.argsort(np.arctan2(q[:, 1] - ctr[1], q[:, 0] - ctr[0]))]   # clockwise on screen
+    spacing = np.linalg.norm(q - np.roll(q, 1, 0), axis=1).sum() / (2 * (per_row + nrow - 2))
+    s = int(np.clip(round(spacing), 10, max_px_per_square))
+    ref = make_board(cb).generateImage((cols * s, rows * s), marginSize=0,
+                                       borderBits=1).astype(np.float32)
+    gx, gy = np.meshgrid(np.arange(1, cols), np.arange(1, rows))
+    board_px = np.stack([gx.ravel() * s - 0.5, gy.ravel() * s - 0.5], 1)   # id order
+    outer = board_px[[0, per_row - 1, nrow * per_row - 1, (nrow - 1) * per_row]]  # clockwise
+    g32 = gray.astype(np.float32)
+    crit = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 60, 1e-5)
+    best = (-2.0, None)
+    for k in range(4):
+        dst = np.roll(q, -k, axis=0)
+        H0 = cv2.getPerspectiveTransform(outer.astype(np.float32), dst.astype(np.float32))
+        H = H0.astype(np.float64)
+        try:
+            _, He = cv2.findTransformECC(ref, g32, H0.astype(np.float32), cv2.MOTION_HOMOGRAPHY,
+                                         crit, None, 3)
+            He = He.astype(np.float64)
+            moved = cv2.perspectiveTransform(outer.reshape(-1, 1, 2), He).reshape(-1, 2) - dst
+            if np.linalg.norm(moved, axis=1).max() <= max(4.0, 0.4 * spacing):
+                H = He
+        except cv2.error:
+            pass                         # no convergence (wrong rotation, blur): keep the clicks
+        score = _board_ncc(gray, H, ref, s // 2)
+        if score > best[0]:
+            best = (score, H)
+    score, H = best
+    pts = cv2.perspectiveTransform(board_px.reshape(-1, 1, 2), H).reshape(-1, 2)
+    return pts, float(score)

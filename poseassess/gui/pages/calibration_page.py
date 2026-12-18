@@ -938,13 +938,19 @@ class CalibrationPage(BasePage):
         from poseassess.core.calibration.board_detect import corners_from_outer4
         from poseassess.core.calibration.origin import canonicalize
         cb = proj.config.extrinsic_cb()
+        if cb.is_charuco:
+            from poseassess.core.calibration.charuco import grid_from_clicks
+            try:
+                pts, _ = grid_from_clicks(gray, cb, clicks)
+            except Exception as e:  # noqa: BLE001
+                QMessageBox.warning(self, "4-corner mode", f"Could not build the grid: {e}")
+                return
+            self._four_charuco(gray, pts, cb)
+            return
         try:
             pts = corners_from_outer4(gray, cb.corners_nb, clicks)
         except Exception as e:  # noqa: BLE001
             QMessageBox.warning(self, "4-corner mode", f"Could not build the grid: {e}")
-            return
-        if cb.is_charuco:
-            self._four_charuco(gray, pts, cb)
             return
         g = canonicalize(gray, pts, cb.corners_nb, origin_square=cb.origin_square,
                          invert_z=getattr(cb, "invert_z", False))
@@ -989,14 +995,19 @@ class CalibrationPage(BasePage):
         self._on_points_changed(len(pts))
         n_known = 0 if known is None or known.ids is None else len(known.ids)
         sure = margin >= 0.03 or n_known >= 2
+        weak = score < C.MATCH_MIN
         self._set_auto_status(
             f"ChArUco grid from 4 clicks: {len(pts)} corners, ids from the board pattern "
             f"(match {score:.2f}, lead {margin:.2f}"
             + (f", {n_known} decoded markers agree" if n_known >= 2 else "") + "). "
             "GREEN = corner id 0. Drag any corner that is off, then Save corners."
+            + ("" if not weak else "<br><b>Weak match with the board pattern: the board is "
+                                   "too small or blurred in this view, the corners may be "
+                                   "off. Check every corner, or record the board closer / "
+                                   "at 1280x720.</b>")
             + ("" if sure else "<br><b>Low confidence: check that the GREEN corner is "
                                "the same board corner as in the other cameras.</b>"),
-            "ok" if sure else "warn")
+            "ok" if sure and not weak else "warn")
 
     def _rotate_corners(self, clockwise: bool):
         proj = self.state.project
