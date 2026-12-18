@@ -151,6 +151,20 @@ def _detect_views(images, board, corners_nb, square_size, camera_index, progress
     return obj_points, img_points, image_size, rejected
 
 
+def _check_board(images, board, camera_index: int) -> None:
+    """RuntimeError when the views show another board than the settings (a ChArUco board
+    with the board type on Checkerboard, other columns x rows, ...): its corners would get
+    the wrong ids or the plain grid would be fitted onto squares and markers."""
+    import cv2
+    from .charuco import board_mismatch
+
+    picks = [images[int(k)] for k in np.unique(np.linspace(0, len(images) - 1,
+                                                           num=min(8, len(images))).astype(int))]
+    wrong = board_mismatch((cv2.imread(str(p)) for p in picks), board, max_frames=len(picks))
+    if wrong:
+        raise RuntimeError(f"cam{camera_index:02d}: {wrong}")
+
+
 def calibrate_intrinsic_camera(
     frames_dir: Path,
     corners_nb: Sequence[int],
@@ -175,6 +189,7 @@ def calibrate_intrinsic_camera(
     )
     if not images:
         raise FileNotFoundError(f"no calibration images in {frames_dir}")
+    _check_board(images, board, camera_index)
 
     obj_points, img_points, image_size, _rej = _detect_views(
         images, board, corners_nb, square_size, camera_index, progress)

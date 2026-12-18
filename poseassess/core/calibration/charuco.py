@@ -489,3 +489,256 @@ def align_detection(img: np.ndarray, det: CharucoDetection, cb,
             or np.median(np.linalg.norm(aligned - pts, axis=1)) > max(1.5, 0.25 * spacing)):
         return det
     return CharucoDetection(aligned, det.ids, det.n_total, det.method + "+aligned")
+
+
+# --------------------------------------------------------------------------- #
+# Is the board in the picture the board of the settings?
+# --------------------------------------------------------------------------- #
+# Dictionaries a printed board may use (the ones the board editor offers), and the markers of
+# one dictionary a picture needs before it says anything about the board. On 108 photos and
+# video frames without markers (OpenCV samples: chessboards, street scenes, text, shapes) no
+# dictionary ever found 3 distinct markers, on OpenCV 4.11 and 5.1.
+MIN_MARKER_PERIMETER_PX = 32
+BOARD_DICTS = ("DICT_4X4_50", "DICT_4X4_100", "DICT_4X4_250", "DICT_5X5_50", "DICT_5X5_100",
+               "DICT_6X6_50", "DICT_6X6_250", "DICT_ARUCO_ORIGINAL")
+CHECK_MIN_MARKERS = 3
+
+
+@dataclass
+class BoardCheck:
+    """What the ArUco markers of one picture say about the configured board.
+
+    ``status``: ``"ok"`` (the configured ChArUco board is in view), ``"mismatch"`` (another
+    board is; ``kind`` says how it differs) or ``"unknown"`` (too few markers to tell: no
+    ChArUco board in view, or it is too small to read). ``kind``: ``"charuco"`` (a ChArUco
+    board but the settings say plain checkerboard), ``"dictionary"`` (markers of another
+    dictionary), ``"ids"`` (marker ids that are not on the configured board), ``"two"`` (the
+    configured board and a second board of the same dictionary) or ``"layout"`` (the ids are
+    on it, but placed differently: other columns x rows)."""
+    status: str = "unknown"
+    kind: str = ""
+    dictionary: str = ""
+    ids: tuple = ()
+
+
+_MARKER_DETECTORS: dict = {}
+
+
+def _marker_detector(dictionary: str, far: bool, size: int):
+    """ArUco detector for pictures whose longer side is ``size`` px. Markers down to 8 px a
+    side (smaller ones cannot be decoded anyway); a fixed perimeter rate would also look at
+    1-2 px contours in small pictures, which takes seconds on a noisy one."""
+    import cv2
+    rate = round(min(0.03, MIN_MARKER_PERIMETER_PX / max(int(size), 1)), 4)
+    key = (dictionary, far, rate)
+    det = _MARKER_DETECTORS.get(key)
+    if det is None:
+        dp = cv2.aruco.DetectorParameters()
+        dp.minMarkerPerimeterRate = rate
+        if far:                            # like the "far" ChArUco detector (_detectors)
+            dp.adaptiveThreshWinSizeMin, dp.adaptiveThreshWinSizeMax = 3, 53
+            dp.adaptiveThreshWinSizeStep = 4
+            dp.perspectiveRemovePixelPerCell = 8
+        det = cv2.aruco.ArucoDetector(_dictionary(dictionary), dp)
+        _MARKER_DETECTORS[key] = det
+    return det
+
+
+def find_markers(gray: np.ndarray, dictionary: str, thorough: bool = False):
+    """ArUco markers of one dictionary: ``(corners (N, 4, 2), ids (N,))``. ``thorough``: when
+    fewer than `CHECK_MIN_MARKERS` are found, look again in a 2x up-sampled copy, then with
+    more adaptive thresholds (small or oblique markers of a board further away)."""
+    import cv2
+
+    def run(g, far=False):
+        corners, ids, _rej = _marker_detector(dictionary, far, max(g.shape)).detectMarkers(g)
+        if ids is None or len(ids) == 0:
+            return np.zeros((0, 4, 2)), np.zeros(0, int)
+        return (np.asarray(corners, np.float64).reshape(-1, 4, 2),
+                np.asarray(ids).reshape(-1).astype(int))
+
+    def n(i):
+        return len(set(i.tolist()))
+
+    c, i = run(gray)
+    if not thorough or n(i) >= CHECK_MIN_MARKERS:
+        return c, i
+    if max(gray.shape) <= 2400:
+        c2, i2 = run(cv2.resize(gray, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC))
+        if n(i2) > n(i):
+            c, i = (c2 + 0.5) / 2.0 - 0.5, i2      # pixel centres under the resize
+        if n(i) >= CHECK_MIN_MARKERS:
+            return c, i
+    c3, i3 = run(gray, far=True)
+    return (c3, i3) if n(i3) > n(i) else (c, i)
+
+
+def _family(dictionary: str) -> str:
+    """"4X4" for DICT_4X4_50 / _100 / _250 (same codes), "ARUCO_ORIGINAL" for that one."""
+    name = str(dictionary).upper().replace("DICT_", "")
+    return name.rsplit("_", 1)[0] if name[:1].isdigit() else name
+
+
+def _most_markers(gray: np.ndarray, dictionaries) -> tuple[str, np.ndarray, np.ndarray]:
+    """The dictionary that finds the most distinct markers (the first, i.e. the smallest
+    dictionary of a family, on a tie) with its markers."""
+    best = ("", np.zeros((0, 4, 2)), np.zeros(0, int))
+    for d in dictionaries:
+        try:
+            c, i = find_markers(gray, d)
+        except ValueError:          # a dictionary this OpenCV does not know
+            continue
+        if len(set(i.tolist())) > len(set(best[2].tolist())):
+            best = (d, c, i)
+    return best
+
+
+def _layout_fit(corners: np.ndarray, ids: np.ndarray, cb) -> tuple[int, int, list, int]:
+    """(markers whose id is on the configured board, how many of them fit ONE homography of
+    the board's marker layout, the off-board ids, how many ids were seen more than once)."""
+    import cv2
+    board = make_board(cb)
+    bids = np.asarray(board.getIds()).reshape(-1)
+    objs = board.getObjPoints()
+    pos = {int(b): np.asarray(objs[k], np.float64).reshape(4, 3)[:, :2]
+           for k, b in enumerate(bids)}
+    on = [k for k, i in enumerate(ids) if int(i) in pos]
+    off = sorted({int(i) for i in ids if int(i) not in pos})
+    _u, counts = np.unique(np.asarray(ids, int), return_counts=True)
+    dups = int((counts > 1).sum())
+    if len(on) < CHECK_MIN_MARKERS:
+        return len(on), 0, off, dups
+    src = np.concatenate([pos[int(ids[k])] for k in on]).astype(np.float32)
+    dst = np.concatenate([corners[k] for k in on]).astype(np.float32)
+    sides = [np.linalg.norm(c - np.roll(c, 1, axis=0), axis=1).mean() for c in corners[on]]
+    thr = max(2.0, 0.3 * float(np.median(sides)))
+    H, _ = cv2.findHomography(src, dst, cv2.RANSAC, thr, maxIters=2000, confidence=0.999)
+    if H is None:
+        return len(on), 0, off, dups
+    proj = cv2.perspectiveTransform(src.reshape(-1, 1, 2), H).reshape(-1, 4, 2)
+    err = np.linalg.norm(proj - dst.reshape(-1, 4, 2), axis=2).max(axis=1)
+    return len(on), int((err < thr).sum()), off, dups
+
+
+def check_board(img: np.ndarray, cb) -> BoardCheck:
+    """Compare the markers in one picture with the configured board (`BoardCheck`).
+
+    Plain checkerboard settings: 3+ markers of one dictionary = a ChArUco board is in view
+    (the plain grid detector would fit its grid onto the squares and markers anyway).
+    ChArUco settings: the markers of the configured dictionary must have ids of the board and
+    sit where the board has them (one homography fits 80 % of them); when that dictionary
+    sees too little, the other dictionaries are tried. A second board of the same dictionary
+    in view (2+ ids twice, or 2+ ids that are not on the board) also counts as a mismatch:
+    OpenCV's ChArUco detection then mostly finds nothing (synthetic scenes with the 4x3 and
+    the 7x5 board: 0 corners in 5 of 6)."""
+    import cv2
+    gray = img if img.ndim == 2 else cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    if cb is None or not getattr(cb, "is_charuco", False):
+        d, _c, i = _most_markers(gray, BOARD_DICTS)
+        if len(set(i.tolist())) < CHECK_MIN_MARKERS:
+            _c, i = find_markers(gray, BOARD_DICTS[0], thorough=True)
+            d = BOARD_DICTS[0]
+        u = tuple(sorted(set(i.tolist())))
+        if len(u) >= CHECK_MIN_MARKERS:
+            return BoardCheck("mismatch", "charuco", d, u)
+        return BoardCheck()
+    own = str(cb.aruco_dict)
+    corners, ids = find_markers(gray, own, thorough=True)
+    u = tuple(sorted(set(ids.tolist())))
+    if len(u) < CHECK_MIN_MARKERS:
+        others = [d for d in BOARD_DICTS if _family(d) != _family(own)]
+        d, _c, i = _most_markers(gray, others)
+        ou = tuple(sorted(set(i.tolist())))
+        if len(ou) >= CHECK_MIN_MARKERS:
+            return BoardCheck("mismatch", "dictionary", d, ou)
+        return BoardCheck()
+    n_on, fit, off, dups = _layout_fit(corners, ids, cb)
+    second = len(off) >= 2 or dups >= 2
+    if fit >= CHECK_MIN_MARKERS and fit >= 0.8 * n_on and not second:
+        return BoardCheck("ok", "", own, u)
+    if fit >= CHECK_MIN_MARKERS and second:
+        return BoardCheck("mismatch", "two", own, u)
+    if len(off) >= CHECK_MIN_MARKERS:
+        return BoardCheck("mismatch", "ids", own, u)
+    if n_on >= CHECK_MIN_MARKERS:
+        return BoardCheck("mismatch", "layout", own, u)
+    return BoardCheck("unknown", "", own, u)
+
+
+def _guess_squares(ids) -> str:
+    """"7 x 5" when the ids are exactly 0..n-1 and one board size (columns >= rows >= 3)
+    has n markers, else ""."""
+    u = sorted(set(int(i) for i in ids))
+    if not u or u[0] != 0 or len(u) != u[-1] + 1:
+        return ""
+    n = len(u)
+    sizes = [(c, r) for r in range(3, 41) for c in range(r, 41) if c * r // 2 == n]
+    return f"{sizes[0][0]} x {sizes[0][1]}" if len(sizes) == 1 else ""
+
+
+def _id_range(ids) -> str:
+    u = sorted(set(int(i) for i in ids))
+    if not u:
+        return ""
+    return f"{u[0]}-{u[-1]}" if len(u) == u[-1] - u[0] + 1 else ", ".join(map(str, u[:12])) + (
+        ", ..." if len(u) > 12 else "")
+
+
+def mismatch_message(check: BoardCheck, cb, where: str = "Calibration board") -> str:
+    """What to change, for a ``"mismatch"`` `BoardCheck` ("" otherwise). ``where``: the board
+    setting on 1. Project ("Calibration board" or "Extrinsic board")."""
+    if check.status != "mismatch":
+        return ""
+    guess = _guess_squares(check.ids)
+    looks = f" It looks like a {guess} squares board." if guess else ""
+    fix = f"In 1. Project set the {where} to the printed board, click Save settings and try again."
+    seen = f"markers {_id_range(check.ids)} of {check.dictionary}"
+    if check.kind == "charuco":
+        return (f"The picture shows a ChArUco board ({seen}), but the {where} is a plain "
+                f"checkerboard. In 1. Project set the {where} to ChArUco"
+                + (f" ({guess} squares, {check.dictionary})" if guess else "")
+                + ", click Save settings and try again.")
+    cols, rows = cb.squares
+    have = (f"ChArUco {cols} x {rows} squares, {cb.aruco_dict}"
+            + (f", first id {cb.id_offset}" if cb.id_offset else ""))
+    if check.kind == "dictionary":
+        return (f"The board in the picture uses {check.dictionary} markers, but the {where} "
+                f"is set to {cb.aruco_dict}.{looks} {fix}")
+    if check.kind == "ids":
+        n = (cols * rows) // 2
+        return (f"The picture shows {seen}, but the {where} ({have}) only has markers "
+                f"{cb.id_offset}-{cb.id_offset + n - 1}.{looks} A different board is in view: "
+                f"{fix} If two boards are in view, keep only one.")
+    if check.kind == "two":
+        return (f"Two boards are in the picture ({seen}): the {where} ({have}) and another "
+                f"board with markers of the same dictionary. The ChArUco detection mixes them "
+                f"up: keep only the {where} in view (cover or remove the other board) and "
+                f"record again.")
+    return (f"The markers in the picture ({seen}) are not laid out like the {where} "
+            f"({have}).{looks} Count the squares of the print (columns across, rows down, as "
+            f"printed). {fix} If two boards are in view, keep only one.")
+
+
+def board_mismatch(frames, cb, where: str = "Calibration board", max_frames: int = 6) -> str:
+    """Check up to ``max_frames`` pictures (any iterable of images); a message saying what to
+    change when most of the pictures that tell anything show another board, else ""."""
+    checks = []
+    for k, img in enumerate(frames):
+        if k >= max_frames:
+            break
+        if img is None:
+            continue
+        c = check_board(img, cb)
+        if c.status != "unknown":
+            checks.append(c)
+        if sum(x.status == "ok" for x in checks) >= 3:
+            break
+    bad = [c for c in checks if c.status == "mismatch"]
+    if not bad or len(bad) <= len(checks) - len(bad):
+        return ""
+    kinds = [k for k in ("charuco", "dictionary", "ids", "two", "layout")
+             if any(c.kind == k for c in bad)]
+    kind = max(kinds, key=lambda k: sum(c.kind == k for c in bad))
+    same = [c for c in bad if c.kind == kind]
+    ids = tuple(sorted(set().union(*[set(c.ids) for c in same])))
+    return mismatch_message(BoardCheck("mismatch", kind, same[0].dictionary, ids), cb, where)

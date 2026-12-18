@@ -106,6 +106,22 @@ def auto_extract_intrinsic_frames(
     diag = (w ** 2 + h ** 2) ** 0.5
     min_dist = min_center_dist_frac * diag
 
+    # the board in the video must be the configured one, else the saved views (and the
+    # intrinsics) would use wrong corners: look at a few frames over the whole video first
+    from .charuco import board_mismatch
+
+    def spread_frames(n=8):
+        for k in np.linspace(0, max(total - 1, 0), num=min(n, max(total, 1))).astype(int):
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(k))
+            ok, im = cap.read()
+            if ok:
+                yield im
+
+    wrong = board_mismatch(spread_frames(), board, where="Calibration board", max_frames=8)
+    if wrong:
+        cap.release()
+        raise RuntimeError(wrong)
+
     kept_centers: list[np.ndarray] = []
     saved: list[Path] = []
     idx = 0
@@ -317,6 +333,14 @@ class AutoCornersResult:
     square_colour: str = ""
     message: str = ""
     ids: Optional[np.ndarray] = None   # ChArUco corner ids (None for a plain grid)
+    wrong_board: bool = False          # the pictures show another board than the settings
+
+
+def board_setting_name(project, extrinsic: bool) -> str:
+    """The 1. Project setting of the board of a step: "Extrinsic board" when the extrinsics
+    use their own board, else "Calibration board"."""
+    sep = bool(getattr(project.config, "separate_extrinsic_board", False))
+    return "Extrinsic board" if extrinsic and sep else "Calibration board"
 
 
 def auto_detect_extrinsic_corners(project, camera_index: int,
@@ -354,6 +378,17 @@ def auto_detect_extrinsic_corners(project, camera_index: int,
                 yield im
 
     eb = project.config.extrinsic_cb()
+    # A board other than the settings' (e.g. a ChArUco board with the board type still on
+    # Checkerboard) gives wrong corners, not "not found": check the first frames first.
+    from .charuco import board_mismatch
+    first = frames()
+    try:
+        wrong = board_mismatch(first, eb, where=board_setting_name(project, True))
+    finally:
+        first.close()
+    if wrong:
+        return AutoCornersResult(camera_index, False, method="wrong_board", message=wrong,
+                                 wrong_board=True)
     if eb.is_charuco:
         return _auto_detect_charuco(project, camera_index, eb, frames(), save)
 

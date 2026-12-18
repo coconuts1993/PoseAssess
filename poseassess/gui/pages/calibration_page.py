@@ -112,6 +112,7 @@ class _ExtractWorker(QObject):
         self.step = step
 
     def run(self):
+        self.error = None
         try:
             from poseassess.core.calibration import auto_extract_intrinsic_frames
             saved = auto_extract_intrinsic_frames(
@@ -120,6 +121,7 @@ class _ExtractWorker(QObject):
                 board=self.board)
             self.done.emit(len(saved))
         except Exception as e:  # noqa: BLE001
+            self.error = str(e) or type(e).__name__
             self.log.emit(f"extract failed: {type(e).__name__}: {e}")
             self.done.emit(0)
 
@@ -693,6 +695,11 @@ class CalibrationPage(BasePage):
 
     def _on_extract_done(self, n):
         self.auto_extract_btn.setEnabled(True)
+        err = getattr(self._ex_worker, "error", None)
+        if err:
+            self.info.setText(f"extract failed: {err}")
+            QMessageBox.warning(self, "Auto-extract", err)
+            return
         self.info.setText(f"extracted {n} intrinsic frames.")
         if self.rb_intri.isChecked():
             self._refresh_captured()
@@ -796,6 +803,9 @@ class CalibrationPage(BasePage):
         cam = self._cur_corner_cam()
         if proj.config.extrinsic_cb().is_charuco:
             r = auto_detect_extrinsic_corners(proj, cam, save=True)
+            if r.wrong_board:
+                self._wrong_board(r.message)
+                return
             if not r.ok:
                 self._set_auto_status(r.message + "<br><b>Use 4-corner mode: click the 4 "
                                       "outermost inner corners; the ids are found from the "
@@ -805,6 +815,9 @@ class CalibrationPage(BasePage):
             self._set_auto_status(r.message + " - saved.", "ok")
             return
         r = auto_detect_extrinsic_corners(proj, cam, save=False)
+        if r.wrong_board:
+            self._wrong_board(r.message)
+            return
         if not r.ok:
             self._set_auto_status(r.message, "bad")
             QMessageBox.information(
@@ -838,8 +851,23 @@ class CalibrationPage(BasePage):
         self._auto_thread.finished.connect(self._auto_thread.deleteLater)
         self._auto_thread.start()
 
+    def _wrong_board(self, message: str, cams: str = ""):
+        """The pictures show another board than the settings: say what to change."""
+        self._set_auto_status(message, "bad")
+        QMessageBox.warning(self, "Board does not match the settings",
+                            (f"{cams}:\n\n" if cams else "") + message)
+
     def _auto_all_done(self, results):
         proj = self.state.project
+        wrong = [r for r in results if r.wrong_board]
+        if wrong:
+            # usually the same message for every camera: show each text once
+            texts: dict[str, list[str]] = {}
+            for r in wrong:
+                texts.setdefault(r.message, []).append(proj.cam_name(r.camera_index))
+            self._load_corner_image()
+            self._wrong_board("\n\n".join(f"{', '.join(c)}: {m}" for m, c in texts.items()))
+            return
         found = [r for r in results if r.ok]
         missing = [proj.cam_name(r.camera_index) for r in results if not r.ok]
         charuco = proj.config.extrinsic_cb().is_charuco
@@ -936,8 +964,14 @@ class CalibrationPage(BasePage):
         if not proj or gray is None:
             return
         from poseassess.core.calibration.board_detect import corners_from_outer4
+        from poseassess.core.calibration.charuco import board_mismatch
+        from poseassess.core.calibration.orchestrator import board_setting_name
         from poseassess.core.calibration.origin import canonicalize
         cb = proj.config.extrinsic_cb()
+        wrong = board_mismatch([gray], cb, where=board_setting_name(proj, True))
+        if wrong:
+            self._wrong_board(wrong)
+            return
         if cb.is_charuco:
             from poseassess.core.calibration.charuco import grid_from_clicks
             try:
