@@ -11,23 +11,32 @@ Owner: GUI-CAPTURE (docs/WII_INTEGRATION.md §7). Two workflows:
 * Wii only: uncheck "Record cameras", record the board while another system films, import the
   videos on "3. Videos" and align on "6. Results" (2 small jumps at the start).
 
+"Scan cameras" lists every camera of the PC with its name (virtual cameras such as OBS are
+marked) and "Use found cameras" assigns them to cam01..camNN (and can set the project's number
+of cameras). "Auto record" starts and stops takes by itself: a countdown + fixed length, or a
+person detector watching one camera (a take per visit; ``core.capture.autorecord``).
+
 Nothing here runs unless the page is used: cameras open only on "Open cameras", timers run
-while the page is visible (or recording), the Wii is optional.
+while the page is visible (or recording, or while auto record waits), the Wii is optional.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import re
 import threading
+import time
 from pathlib import Path
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -81,6 +90,21 @@ resolution-specific). Keep Pose2Sim's synchronization stage off for takes record
 export already synchronizes the cameras). <b>📸 Board snapshots</b> saves the current frame of
 every camera for clicking the board corners on <b>2b. Wii Board</b>. Tare the board while it is
 empty, before the subject steps on (tare is locked while recording).</p>
+<p><b>Cameras.</b> <b>Scan cameras</b> tries device indices 0-7 and shows the name of every
+camera found (virtual cameras such as OBS or NDI are marked and never used).
+<b>Use found cameras</b> gives every project camera one of them; a camera keeps its device when
+it already uses one that was found (so it stays the calibrated camera). When more cameras are
+found than the project has, it offers to set the project to that many cameras (calibrate all of
+them on 2. Calibration then). Click <b>▶ Open cameras</b> afterwards.</p>
+<p><b>Auto record.</b> <i>Timer</i>: <b>▶ Start auto record</b> counts down, records one take
+of the set length (or until <b>■ Stop</b>) and exports it like a manual take. <i>Person in
+view</i>: a person detector (the detector of the Fast pose model, on the CPU) watches one camera;
+a take starts when someone has been in view for the set time and stops when nobody was seen for
+the set time, so every visit becomes one take. These takes are not exported automatically:
+export the one you want on the <i>Takes</i> tab. The checks of <b>● Record</b> (all cameras
+running, no Wii board connected, …) are made once when auto record starts. A short beep marks
+every automatic start and stop. <b>■ Stop</b> or <b>■ Stop auto record</b> ends auto
+record.</p>
 <p><b>Timing.</b> A frame is timestamped when the camera delivers it, after exposure, USB
 transfer and driver buffering (USB webcams: typically 30-100 ms), so the Wii data would lead
 the video by that much. Record 2 small jumps once, export, run the pipeline and use <i>Check
@@ -192,6 +216,14 @@ class CapturePage(BasePage):
         self._status_tick = 0
         self._export_rec_id: str | None = None
         self._wii_link: str | None = None  # last board link state written to the take
+        self._probe_skip: set[int] = set()
+        self._scan_names: list[str] = []   # DirectShow names of the last scan (index order)
+        # auto record: None | ("timer", TimedTake) | ("person", PresenceTrigger)
+        self._auto = None
+        self._auto_det = None       # DetectorThread of "person" auto record
+        self._auto_cam = ""         # camera it watches
+        self._auto_seq = 0          # last detection result handed to the trigger
+        self._auto_take = False     # the running take was started by auto record
 
         root = QHBoxLayout(self)
         root.addWidget(self._build_left())
@@ -289,6 +321,7 @@ class CapturePage(BasePage):
         self.events_list.setToolTip("Events of the current take (time since the start).")
         tf.addWidget(self.events_list)
         lv.addWidget(take)
+        lv.addWidget(self._build_auto_box())
 
         cams = QGroupBox("Cameras")
         cv = QVBoxLayout(cams)
@@ -302,11 +335,19 @@ class CapturePage(BasePage):
         self.b_scan.setToolTip("Look for cameras on device indices 0-7 (takes a few seconds; "
                                "cameras that are open here are not probed).")
         self.b_scan.clicked.connect(self._scan_cameras)
+        self.b_use_found = QPushButton("Use found cameras")
+        self.b_use_found.setToolTip(
+            "Give every project camera one of the cameras found by \"Scan cameras\" (virtual "
+            "cameras such as OBS are skipped). A camera keeps its device when that device was "
+            "found. With more cameras than the project has, it offers to change the project.")
+        self.b_use_found.clicked.connect(self._use_found_cameras)
+        self.b_use_found.setEnabled(False)
         cv.addWidget(self.b_open)
         row = QHBoxLayout()
         row.addWidget(self.b_close)
         row.addWidget(self.b_scan)
         cv.addLayout(row)
+        cv.addWidget(self.b_use_found)
         self.cams_label = QLabel("<small>Cameras closed.</small>")
         self.cams_label.setWordWrap(True)
         cv.addWidget(self.cams_label)
@@ -357,6 +398,72 @@ class CapturePage(BasePage):
         scroll.setFixedWidth(258)
         return scroll
 
+    def _build_auto_box(self) -> QWidget:
+        box = QGroupBox("Auto record")
+        v = QVBoxLayout(box)
+        self.auto_mode = QComboBox()
+        self.auto_mode.addItem("Manual (● Record)", "manual")
+        self.auto_mode.addItem("Timer", "timer")
+        self.auto_mode.addItem("Person in view", "person")
+        self.auto_mode.setToolTip(
+            "Timer: countdown, then one take of a fixed length.\nPerson in view: a take starts "
+            "when someone walks into the view of the watched camera and stops when nobody is "
+            "in view any more (one take per visit).")
+        self.auto_mode.currentIndexChanged.connect(self._on_auto_mode)
+        v.addWidget(self.auto_mode)
+
+        self.auto_timer_w = QWidget()
+        tf = QFormLayout(self.auto_timer_w)
+        tf.setContentsMargins(0, 0, 0, 0)
+        self.auto_countdown = QSpinBox()
+        self.auto_countdown.setRange(0, 600)
+        self.auto_countdown.setSuffix(" s")
+        self.auto_countdown.setToolTip("Time to get into position before the take starts.")
+        self.auto_duration = QSpinBox()
+        self.auto_duration.setRange(0, 36000)
+        self.auto_duration.setSuffix(" s")
+        self.auto_duration.setSpecialValueText("until ■ Stop")
+        self.auto_duration.setToolTip("Length of the take (0: until ■ Stop).")
+        tf.addRow("Countdown", self.auto_countdown)
+        tf.addRow("Length", self.auto_duration)
+        v.addWidget(self.auto_timer_w)
+
+        self.auto_person_w = QWidget()
+        pf = QFormLayout(self.auto_person_w)
+        pf.setContentsMargins(0, 0, 0, 0)
+        self.auto_watch = QComboBox()
+        self.auto_watch.setToolTip("Camera the person detector watches (it must be open).")
+        self.auto_start_hold = QDoubleSpinBox()
+        self.auto_start_hold.setRange(0.0, 10.0)
+        self.auto_start_hold.setSingleStep(0.5)
+        self.auto_start_hold.setDecimals(1)
+        self.auto_start_hold.setSuffix(" s")
+        self.auto_start_hold.setToolTip("A take starts when a person has been in view this long.")
+        self.auto_stop_hold = QDoubleSpinBox()
+        self.auto_stop_hold.setRange(0.5, 60.0)
+        self.auto_stop_hold.setSingleStep(0.5)
+        self.auto_stop_hold.setDecimals(1)
+        self.auto_stop_hold.setSuffix(" s")
+        self.auto_stop_hold.setToolTip("The take stops when nobody was in view this long.")
+        pf.addRow("Watch", self.auto_watch)
+        pf.addRow("Start after", self.auto_start_hold)
+        pf.addRow("Stop after", self.auto_stop_hold)
+        v.addWidget(self.auto_person_w)
+
+        self.b_auto = QPushButton("▶ Start auto record")
+        self.b_auto.clicked.connect(self._toggle_auto)
+        v.addWidget(self.b_auto)
+        self.auto_label = QLabel("")
+        self.auto_label.setWordWrap(True)
+        v.addWidget(self.auto_label)
+        for w in (self.auto_countdown, self.auto_duration):
+            w.valueChanged.connect(self._save_settings)
+        for w in (self.auto_start_hold, self.auto_stop_hold):
+            w.valueChanged.connect(self._save_settings)
+        self.auto_watch.currentIndexChanged.connect(self._save_settings)
+        self._show_auto_mode()
+        return box
+
     def _build_wii_box(self) -> QWidget:
         from ..widgets.cop_view import CopView
 
@@ -389,7 +496,7 @@ class CapturePage(BasePage):
         self.cam_table.setHorizontalHeaderLabels(
             ["Camera", "Use", "Source (device index / file)", "", "Resolution", "FPS", "Status"])
         hh = self.cam_table.horizontalHeader()
-        for c, width in ((0, 60), (1, 36), (2, 190), (3, 30), (4, 100), (5, 70)):
+        for c, width in ((0, 60), (1, 36), (2, 280), (3, 30), (4, 100), (5, 70)):
             hh.setSectionResizeMode(c, QHeaderView.Interactive)
             self.cam_table.setColumnWidth(c, width)
         hh.setStretchLastSection(True)
@@ -482,6 +589,7 @@ class CapturePage(BasePage):
         self._update_controls()
 
     def _close_session(self, reason: str = "") -> None:
+        self._stop_auto(f"Auto record stopped: {reason}." if reason else "", stop_take=False)
         s = self._session
         self._session = None
         if getattr(self.state, "capture_session", None) is s:
@@ -513,6 +621,7 @@ class CapturePage(BasePage):
             if not self.subject_edit.text():
                 self.subject_edit.setText(s.subject)
             names = sorted(s.cameras)
+            self._load_auto_ui(s.auto, names)
             self.grid.set_cameras(names)
             self.cam_table.setRowCount(len(names))
             for r, cam in enumerate(names):
@@ -571,7 +680,9 @@ class CapturePage(BasePage):
             d = found.get(i)
             if d is not None:
                 fps = f" @{d['fps']:.0f}" if d.get("fps") else ""
-                combo.addItem(f"{i} · found {d['width']}x{d['height']}{fps}")
+                name = d.get("name") or "found"
+                virt = " (virtual)" if d.get("virtual") else ""
+                combo.addItem(f"{i} · {name}{virt} {d['width']}x{d['height']}{fps}")
             else:
                 combo.addItem(str(i))
         if isinstance(current, int):
@@ -583,6 +694,33 @@ class CapturePage(BasePage):
         else:
             combo.setEditText(str(current))
         combo.blockSignals(False)
+
+    def _load_auto_ui(self, auto: dict, cams: list[str]) -> None:
+        """Auto record widgets <- ``CaptureSettings.auto`` (called with ``_loading`` set)."""
+        from poseassess.core.capture.settings import auto_settings
+
+        a = auto_settings(auto)
+        i = self.auto_mode.findData(a["mode"])
+        self.auto_mode.setCurrentIndex(max(0, i))
+        self.auto_countdown.setValue(int(round(a["countdown_s"])))
+        self.auto_duration.setValue(int(round(a["duration_s"])))
+        self.auto_start_hold.setValue(float(a["start_hold_s"]))
+        self.auto_stop_hold.setValue(max(0.5, float(a["stop_hold_s"])))
+        self.auto_watch.clear()
+        self.auto_watch.addItems(cams)
+        j = self.auto_watch.findText(a["watch"])
+        self.auto_watch.setCurrentIndex(j if j >= 0 else 0)
+        self._show_auto_mode()
+
+    def _show_auto_mode(self):
+        mode = self.auto_mode.currentData()
+        self.auto_timer_w.setVisible(mode == "timer")
+        self.auto_person_w.setVisible(mode == "person")
+
+    def _on_auto_mode(self, *_):
+        self._show_auto_mode()
+        self._update_controls()
+        self._save_settings()
 
     def _cam_rows(self) -> list[str]:
         return [self.cam_table.item(r, 0).text() for r in range(self.cam_table.rowCount())
@@ -623,6 +761,14 @@ class CapturePage(BasePage):
         self._settings.latency_ms = float(self.latency_spin.value())
         self._settings.keep_raw = self.chk_keep_raw.isChecked()
         self._settings.subject = self.subject_edit.text().strip()
+        self._settings.auto = {
+            "mode": self.auto_mode.currentData() or "manual",
+            "countdown_s": self.auto_countdown.value(),
+            "duration_s": self.auto_duration.value(),
+            "watch": self.auto_watch.currentText() or "cam01",
+            "start_hold_s": round(self.auto_start_hold.value(), 1),
+            "stop_hold_s": round(self.auto_stop_hold.value(), 1),
+        }
         try:
             from poseassess.core.capture.settings import save_capture_settings
 
@@ -709,6 +855,8 @@ class CapturePage(BasePage):
         s = self._session
         if s is None or s.recording or self._opening is not None:
             return
+        if self._auto is not None:
+            self._stop_auto("Auto record stopped: the cameras were closed.", stop_take=False)
         try:
             s.stop_cameras()  # in parallel, one shared timeout
         except Exception:
@@ -732,10 +880,12 @@ class CapturePage(BasePage):
 
         def work():
             try:
+                from poseassess.core.capture.devices import describe, list_video_devices
                 from poseassess.core.capture.session import probe_cameras
 
                 found = probe_cameras(MAX_DEVICE_INDEX, 3.0, skip=skip)
-                bridge.done.emit(found, "")
+                names = list_video_devices()
+                bridge.done.emit({"found": describe(found, names), "names": names}, "")
             except Exception as e:  # noqa: BLE001
                 bridge.done.emit([], _format_error(e))
 
@@ -750,6 +900,9 @@ class CapturePage(BasePage):
     def _on_scan_done(self, found, error):
         self.b_scan.setText("Scan cameras")
         self._probe_thread = None
+        if isinstance(found, dict):
+            self._scan_names = list(found.get("names") or [])
+            found = found.get("found") or []
         self._update_controls()
         if error:
             QMessageBox.warning(self, "Scan cameras", error)
@@ -764,15 +917,125 @@ class CapturePage(BasePage):
                     self._fill_sources(src, cur if cur is not None else r)
                 finally:
                     self._loading = False
-        parts = [f"{d['index']} ({d['width']}x{d['height']}"
-                 + (f", {d['fps']:.0f} fps)" if d.get("fps") else ")") for d in self._found]
+        parts = []
+        for d in self._found:
+            name = f" {d['name']}" if d.get("name") else ""
+            size = f"{d['width']}x{d['height']}" + (f", {d['fps']:.0f} fps" if d.get("fps") else "")
+            virt = " <b>virtual, not used</b>" if d.get("virtual") else ""
+            parts.append(f"{d['index']}{name} ({size}){virt}")
         skipped = sorted(getattr(self, "_probe_skip", set()))
+        names = getattr(self, "_scan_names", []) or []
         txt = ("Found: " + ", ".join(parts)) if parts else \
             f"No camera found on device indices 0-{MAX_DEVICE_INDEX - 1}."
         if skipped:
-            txt += f" In use here (not probed): {', '.join(map(str, skipped))}."
+            used = [f"{i}" + (f" {names[i]}" if i < len(names) else "") for i in skipped]
+            txt += f" In use here (not probed): {', '.join(used)}."
+        n_real = len(self._usable_devices())
+        if n_real:
+            txt += (f" → <b>Use found cameras</b> assigns these {n_real} camera(s) to the "
+                    f"project's {len(self._cam_rows())}.")
         self.scan_label.setText(f"<small>{txt}</small>")
         self.tabs.setCurrentIndex(0)
+
+    def _usable_devices(self) -> list[int]:
+        """Device indices of the last scan that can be capture cameras: the real cameras found
+        plus the ones this page is streaming from (not probed, but certainly cameras)."""
+        real = {int(d["index"]) for d in self._found if not d.get("virtual")}
+        return sorted(real | set(getattr(self, "_probe_skip", set())))
+
+    def _use_found_cameras(self):
+        proj = self.state.project
+        s = self._session
+        if not proj or s is None or s.recording or self._auto is not None:
+            return
+        devices = self._usable_devices()
+        if not devices:
+            QMessageBox.information(self, "Use found cameras", "No camera was found. Connect the "
+                                    "cameras and click \"Scan cameras\" first.")
+            return
+        cams = self._cam_rows()
+        if len(devices) > len(cams):
+            ans = QMessageBox.question(
+                self, "Use found cameras",
+                f"{len(devices)} cameras were found, the project has {len(cams)}.\n\n"
+                f"Yes: set the project to {len(devices)} cameras (then calibrate all of them on "
+                f"2. Calibration).\nNo: use {len(cams)} of them.",
+                QMessageBox.Yes | QMessageBox.No | QMessageBox.Cancel, QMessageBox.Yes)
+            if ans == QMessageBox.Cancel:
+                return
+            if ans == QMessageBox.Yes:
+                if not self._set_project_cameras(len(devices)):
+                    return
+                s = self._session
+                cams = self._cam_rows()
+                if s is None:
+                    return
+        from poseassess.core.capture.devices import assign_devices
+
+        self._read_table()
+        current = {c: self._settings.cameras[c].source for c in cams
+                   if c in self._settings.cameras}
+        mapping = assign_devices(cams, current, devices)
+        names = getattr(self, "_scan_names", []) or []
+        self._loading = True
+        try:
+            for r, cam in enumerate(cams):
+                dev = mapping.get(cam)
+                cw = self.cam_table.cellWidget(r, 1)
+                chk = cw.findChild(QCheckBox) if cw is not None else None
+                if chk is not None:
+                    chk.setChecked(dev is not None)
+                src = self.cam_table.cellWidget(r, 2)
+                if dev is not None and src is not None:
+                    self._fill_sources(src, dev)
+                    src.setToolTip(src.currentText())
+        finally:
+            self._loading = False
+        self._save_settings()
+        lines = []
+        for cam in cams:
+            dev = mapping.get(cam)
+            if dev is None:
+                lines.append(f"{cam}: no camera left (disabled)")
+            else:
+                name = f" {names[dev]}" if dev < len(names) else ""
+                lines.append(f"{cam} ← {dev}{name}")
+        running = any(st.running for st in s.streams.values())
+        tail = " Click ▶ Open cameras to apply." if running else " Click ▶ Open cameras."
+        self.scan_label.setText("<small>" + "; ".join(lines) + "." + tail + "</small>")
+        self.tabs.setCurrentIndex(0)
+
+    def _set_project_cameras(self, n: int) -> bool:
+        """Set the project's number of cameras to ``n`` (project.toml, Config.toml, calibration
+        folders) and let every page reload. Closes the cameras of this page first."""
+        proj = self.state.project
+        s = self._session
+        if proj is None or (s is not None and s.recording):
+            return False
+        if s is not None and any(st.running for st in s.streams.values()):
+            self._close_cameras()
+        old = proj.config.num_cameras
+        try:
+            proj.config.num_cameras = int(n)
+            for i in range(1, int(n) + 1):
+                proj.intrinsic_cam_dir(i).mkdir(parents=True, exist_ok=True)
+                proj.extrinsic_cam_dir(i).mkdir(parents=True, exist_ok=True)
+            proj.save()
+            from poseassess.core.config_gen import generate_config
+
+            generate_config(proj)
+        except Exception as e:  # noqa: BLE001
+            log.exception("changing the number of cameras failed")
+            proj.config.num_cameras = old  # leave the project as it was
+            try:
+                proj.save()
+            except Exception:  # noqa: BLE001
+                log.exception("restoring project.toml failed")
+            QMessageBox.critical(self, "Use found cameras", "The project could not be set to "
+                                 f"{n} cameras:\n{_format_error(e)}")
+            return False
+        self.state.set_project(proj)  # every page reloads; this one gets n camera rows
+        return True
 
     def _board_snapshots(self):
         proj = self.state.project
@@ -879,49 +1142,75 @@ class CapturePage(BasePage):
     # ================================================================= recording
     def _toggle_record(self):
         s = self._session
+        if self._auto is not None:
+            # ● Record is disabled while auto record waits; ■ Stop also ends auto record
+            self._stop_auto("Auto record stopped by ■ Stop.", stop_take=False)
+            if s is not None and s.recording:
+                self._stop_recording()
+            return
         if s is not None and s.recording:
             self._stop_recording()
         else:
             self._start_recording()
 
-    def _start_recording(self):
+    def _preflight(self, interactive: bool = True) -> tuple[bool, str]:
+        """Checks before a take. ``interactive``: warn / ask with dialogs (● Record, and once
+        when auto record starts). Otherwise (a take started by auto record) the questions count
+        as answered and only hard problems stop the take; returns ``(ok, reason)``."""
+        s = self._session
+        if s is None:
+            return False, "no project"
+        if self._export_running():
+            if interactive:
+                QMessageBox.warning(self, "Record", "Wait until the export has finished.")
+            return False, "an export to videos/ is running"
+        connected = self._wii_connected()
+        if self.chk_record_cams.isChecked():
+            problems = s.video_take_problems()
+            if problems:
+                if interactive:
+                    QMessageBox.warning(
+                        self, "Record", "Every camera of the project must deliver frames "
+                        "before recording:\n\n" + "\n".join(f"• {p}" for p in problems)
+                        + "\n\nSet the sources on the Cameras tab and click ▶ Open cameras, "
+                          "or uncheck \"Record cameras\" to record the Wii Balance Board only.")
+                return False, "; ".join(problems)
+            if interactive:
+                warn = s.size_warnings()
+                if warn and QMessageBox.question(
+                        self, "Record", "\n\n".join(warn) + "\n\nRecord anyway?",
+                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return False, ""
+                if not connected and QMessageBox.question(
+                        self, "Record", "No Wii Balance Board is connected. Record the videos "
+                        "without force data?\n\n(A board that connects during the take is added "
+                        "to it automatically.)",
+                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+                    return False, ""
+        elif not connected:
+            if interactive:
+                QMessageBox.warning(self, "Record", "Nothing to record: no Wii Balance Board is "
+                                    "connected and \"Record cameras\" is unchecked.\n\nSwitch "
+                                    "the board on (or connect it on 2b. Wii Board) and wait "
+                                    "until it shows as connected.")
+            return False, "no Wii Balance Board is connected and \"Record cameras\" is unchecked"
+        return True, ""
+
+    def _start_recording(self, auto: bool = False) -> bool:
+        """Start a take; ``auto``: started by auto record (no dialogs). Returns True when the
+        take runs."""
         proj = self.state.project
         s = self._session
         if not proj or s is None or s.recording:
-            return
-        if self._export_running():
-            QMessageBox.warning(self, "Record", "Wait until the export has finished.")
-            return
+            return False
+        ok, why = self._preflight(interactive=not auto)
+        if not ok:
+            if auto:
+                self._stop_auto(f"Auto record stopped: {why}.", stop_take=False, warn=True)
+            return False
         record_cams = self.chk_record_cams.isChecked()
         wii = self.state.wii
         connected = self._wii_connected()
-        if record_cams:
-            problems = s.video_take_problems()
-            if problems:
-                QMessageBox.warning(self, "Record", "Every camera of the project must deliver "
-                                    "frames before recording:\n\n"
-                                    + "\n".join(f"• {p}" for p in problems)
-                                    + "\n\nSet the sources on the Cameras tab and click ▶ Open "
-                                      "cameras, or uncheck \"Record cameras\" to record the "
-                                      "Wii Balance Board only.")
-                return
-            warn = s.size_warnings()
-            if warn and QMessageBox.question(
-                    self, "Record", "\n\n".join(warn) + "\n\nRecord anyway?",
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-                return
-            if not connected and QMessageBox.question(
-                    self, "Record", "No Wii Balance Board is connected. Record the videos "
-                    "without force data?\n\n(A board that connects during the take is added to "
-                    "it automatically.)",
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
-                return
-        elif not connected:
-            QMessageBox.warning(self, "Record", "Nothing to record: no Wii Balance Board is "
-                                "connected and \"Record cameras\" is unchecked.\n\nSwitch the "
-                                "board on (or connect it on 2b. Wii Board) and wait until it "
-                                "shows as connected.")
-            return
         pose = geometry = None
         try:
             from poseassess.core.balance.board import load_board
@@ -947,18 +1236,25 @@ class CapturePage(BasePage):
                               notes=self.notes_edit.text().strip(),
                               record_cameras=record_cams)
         except Exception as e:  # noqa: BLE001
-            QMessageBox.critical(self, "Record", f"Cannot start recording:\n{_format_error(e)}")
-            return
+            if auto:
+                self._stop_auto(f"Auto record stopped: cannot start recording "
+                                f"({_format_error(e)}).", stop_take=False, warn=True)
+            else:
+                QMessageBox.critical(self, "Record",
+                                     f"Cannot start recording:\n{_format_error(e)}")
+            return False
         try:
             wii.lock_tare("recording")
         except Exception:  # noqa: BLE001
             log.exception("tare lock failed")
         self._wii_link = "wii_connected" if connected else "wii_disconnected"
         self._marks = 0
+        self._auto_take = bool(auto)
         self.events_list.clear()
         self._set_recording_ui(True)
         self._timer.start()
         self._update_rec_label()
+        return True
 
     def _finish_recording(self, s):
         """Stop ``s``'s take and unlock tare; returns the folder (None if not recording)."""
@@ -974,13 +1270,17 @@ class CapturePage(BasePage):
         self._set_recording_ui(False)
         return folder
 
-    def _stop_recording(self):
+    def _stop_recording(self, auto_mode: str | None = None):
+        """Stop the take. ``auto_mode`` ("timer" | "person"): stopped by auto record, so no
+        dialogs; a timer take is exported when videos/ is empty (like a manual take), a person
+        take never (one take per visit: export the one you want on the Takes tab)."""
         s = self._session
         if s is None or not s.recording:
             return
         counts = dict(s.recorder.counts)
         folder = self._finish_recording(s)
-        if not self.isVisible():
+        self._auto_take = False
+        if not self.isVisible() and self._auto is None:
             self._timer.stop()
         self.state.notify_balance_changed("recording")
         self._refresh_takes()
@@ -994,20 +1294,26 @@ class CapturePage(BasePage):
                                f"samples, {counts.get('events', 0)} events")
         err = s.recorder.error
         if err:
-            QMessageBox.warning(self, "Recording", f"The take was saved, but a file could not "
-                                f"be written completely:\n{err}")
+            if auto_mode:
+                self.rec_label.setText(self.rec_label.text() + f"<br><span style='color:{BAD}'>"
+                                       f"A file was not written completely: {err}</span>")
+            else:
+                QMessageBox.warning(self, "Recording", f"The take was saved, but a file could "
+                                    f"not be written completely:\n{err}")
         self._select_take(folder.name)
+        if auto_mode == "person":
+            return
         if meta.get("has_video"):
             proj = self.state.project
             existing = [f for f in proj.videos_dir.glob("cam*.*")] if proj else []
             if not existing:
                 self._start_export(folder.name)
-            elif QMessageBox.question(
+            elif auto_mode is None and QMessageBox.question(
                     self, "Export", f"Replace the trial videos in videos/ with the take "
                     f"{folder.name}?\n\n(You can also export it later from the Takes tab.)",
                     QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.Yes:
                 self._start_export(folder.name)
-        elif meta.get("has_wii"):
+        elif meta.get("has_wii") and auto_mode is None:
             if QMessageBox.question(
                     self, "Wii recording", f"Use the take {folder.name} as the trial's Wii "
                     "recording?\n\nImport the videos of the other system on 3. Videos, run the "
@@ -1027,8 +1333,10 @@ class CapturePage(BasePage):
         self._sc_m.setEnabled(on)
         self.grid.set_recording(on and bool(self._session and self._session.recorder.meta
                                             .get("has_video")))
-        for w in (self.subject_edit, self.notes_edit, self.chk_record_cams, self.cam_table):
+        for w in (self.subject_edit, self.notes_edit):
             w.setEnabled(not on)
+        for w in (self.chk_record_cams, self.cam_table):
+            w.setEnabled(not on and self._auto is None)
         if not on:
             self.rec_label.setText("Not recording")
         self._update_controls()
@@ -1046,6 +1354,162 @@ class CapturePage(BasePage):
             txt += f"<br><span style='color:{BAD}'>{err}</span>"
         if self.rec_label.text() != txt:
             self.rec_label.setText(txt)
+
+    # ================================================================ auto record
+    def _toggle_auto(self):
+        if self._auto is not None:
+            self._stop_auto("Auto record stopped.")
+            return
+        from poseassess.core.capture import autorecord as ar
+
+        s = self._session
+        mode = self.auto_mode.currentData()
+        if s is None or s.recording or mode not in ("timer", "person") or \
+                self._opening is not None:
+            return
+        cam = self.auto_watch.currentText()
+        if mode == "person":
+            st = s.streams.get(cam)
+            if st is None or not st.running:
+                QMessageBox.warning(self, "Auto record", f"{cam} is not open: the person "
+                                    f"detector watches {cam}. Click ▶ Open cameras first.")
+                return
+        if not self._preflight(interactive=True)[0]:
+            return
+        self._save_settings()
+        now = time.monotonic()
+        if mode == "timer":
+            self._auto = ("timer", ar.TimedTake(self.auto_countdown.value(),
+                                                self.auto_duration.value(), now))
+        else:
+            self._auto = ("person", ar.PresenceTrigger(self.auto_start_hold.value(),
+                                                       self.auto_stop_hold.value(),
+                                                       min_take_s=1.0))
+            self._auto_cam = cam
+            self._auto_seq = 0
+            session = s
+            self._auto_det = ar.DetectorThread(lambda: session.latest(cam), ar.PersonDetector,
+                                               rate_hz=4.0).start()
+        self._set_auto_ui(True)
+        self._timer.start()
+        self._auto_tick()
+
+    def _stop_auto(self, msg: str = "", stop_take: bool = True, warn: bool = False):
+        """End auto record. ``stop_take``: also stop a take it started (saved without
+        dialogs). ``warn``: show ``msg`` in a dialog too (auto record stopped by a problem)."""
+        det, self._auto_det = self._auto_det, None
+        if det is not None:
+            det.stop(0.5)
+        was, self._auto = self._auto, None
+        if was is None:
+            return
+        s = self._session
+        if stop_take and self._auto_take and s is not None and s.recording:
+            self._stop_recording(auto_mode=was[0])
+        self._set_auto_ui(False)
+        self.auto_label.setText(msg)
+        if not self.isVisible() and not (s is not None and s.recording):
+            self._timer.stop()
+        if warn and msg:
+            QMessageBox.warning(self, "Auto record", msg)
+
+    def _set_auto_ui(self, on: bool):
+        self.b_auto.setText("■ Stop auto record" if on else "▶ Start auto record")
+        self.b_auto.setStyleSheet(f"background:{ACCENT}; color:white; font-weight:600;" if on
+                                  else "")
+        for w in (self.auto_mode, self.auto_timer_w, self.auto_person_w):
+            w.setEnabled(not on)
+        rec = bool(self._session is not None and self._session.recording)
+        for w in (self.chk_record_cams, self.cam_table):
+            w.setEnabled(not on and not rec)
+        self._update_controls()
+
+    def _auto_tick(self):
+        """Advance auto record (called by the page timer, also while the page is hidden)."""
+        a = self._auto
+        if a is None:
+            return
+        from poseassess.core.capture import autorecord as ar
+
+        s = self._session
+        if s is None:
+            self._stop_auto("Auto record stopped.", stop_take=False)
+            return
+        now = time.monotonic()
+        kind, m = a
+        if kind == "timer":
+            act = m.update(now, s.recording)
+            if act == ar.START:
+                if not self._start_recording(auto=True):
+                    return
+                m.started(now)
+                QApplication.beep()
+            elif act == ar.STOP:
+                QApplication.beep()
+                self._stop_auto("Timer take saved.", stop_take=True)
+                return
+            elif m.done:  # stopped by hand
+                self._stop_auto("Auto record stopped.", stop_take=False)
+                return
+            phase, left = m.status(now)
+            if phase == "countdown":
+                txt = f"<b>Recording starts in {math.ceil(left)} s</b>"
+            elif left is None:
+                txt = "Timer take: recording until ■ Stop."
+            else:
+                txt = f"Timer take: stops in {math.ceil(left)} s."
+        else:
+            det = self._auto_det
+            if det is None:
+                self._stop_auto("Auto record stopped.", stop_take=False)
+                return
+            if det.error and not det.ready and not det.alive:
+                self._stop_auto(f"Auto record stopped: {det.error}. The detector of the Fast "
+                                "pose model is needed (installed with PoseAssess, or downloaded "
+                                "once with internet).", stop_take=False, warn=True)
+                return
+            present = None
+            r = det.result()
+            if r is not None and r[0] != self._auto_seq:
+                self._auto_seq = r[0]
+                present = len(r[2]) > 0
+            act = m.update(now, present, s.recording)
+            if act == ar.START:
+                if not self._start_recording(auto=True):
+                    return
+                m.started(now)
+                QApplication.beep()
+            elif act == ar.STOP:
+                self._stop_recording(auto_mode="person")
+                QApplication.beep()
+            takes = f" {m.takes} take(s) so far." if m.takes else ""
+            if not det.ready:
+                txt = "Loading the person detector…"
+            elif s.recording:
+                txt = (f"<b>Take {m.takes}</b>: stops when nobody was in view of "
+                       f"{self._auto_cam} for {m.stop_hold_s:g} s.")
+            elif m.waiting_s(now) is not None:
+                txt = f"Person in view of {self._auto_cam}…{takes}"
+            else:
+                txt = f"Watching {self._auto_cam}: nobody in view.{takes}"
+            if det.error:
+                txt += f"<br><span style='color:{BAD}'>{det.error}</span>"
+        if self.auto_label.text() != txt:
+            self.auto_label.setText(txt)
+
+    def _draw_person_boxes(self, img):
+        """``img`` with the newest person boxes (at most 1 s old) of auto record drawn in."""
+        det = self._auto_det
+        r = det.result() if det is not None else None
+        if r is None or time.monotonic() - r[1] > 1.0 or not len(r[2]):
+            return img
+        import cv2
+
+        out = img.copy()
+        th = max(2, int(img.shape[0]) // 240)
+        for x1, y1, x2, y2, _score in r[2]:
+            cv2.rectangle(out, (int(x1), int(y1)), (int(x2), int(y2)), (0, 210, 0), th)
+        return out
 
     def _mark_event(self):
         s = self._session
@@ -1359,7 +1823,7 @@ class CapturePage(BasePage):
 
     def hideEvent(self, event):
         super().hideEvent(event)
-        if not (self._session is not None and self._session.recording):
+        if not (self._session is not None and self._session.recording) and self._auto is None:
             self._timer.stop()
 
     def _tick_safe(self):
@@ -1372,6 +1836,8 @@ class CapturePage(BasePage):
         s = self._session
         if s is not None and s.streams:
             s.check_cameras()
+        if self._auto is not None:
+            self._auto_tick()
         if s is not None and s.recording:
             self._update_rec_label()
         if not self.isVisible():
@@ -1393,7 +1859,10 @@ class CapturePage(BasePage):
                     text = f"{st['measured_fps']:.0f} fps · {st['size'][0]}x{st['size'][1]}"
                     if st["lost"]:
                         text += " · NO NEW FRAMES"
-                    self.grid.set_frame(cam, f.image, text)
+                    img = f.image
+                    if self._auto_det is not None and cam == self._auto_cam:
+                        img = self._draw_person_boxes(img)
+                    self.grid.set_frame(cam, img, text)
             self._status_tick += 1
             if self._status_tick % 6 == 0:
                 self._update_cam_status(status)
@@ -1437,9 +1906,15 @@ class CapturePage(BasePage):
         self.b_open.setText("Opening cameras…" if opening else "▶ Open cameras")
         self.b_close.setEnabled(has_proj and not rec and open_n > 0 and not opening)
         scanning = self._probe_thread is not None
+        auto = self._auto is not None
         self.b_scan.setEnabled(has_proj and not rec and not scanning)
+        self.b_use_found.setEnabled(has_proj and not rec and not scanning and not auto
+                                    and not opening and bool(self._usable_devices()))
         self.b_snap.setEnabled(has_proj and open_n > 0 and not opening)
-        self.b_record.setEnabled(has_proj and (rec or not (busy or opening)))
+        self.b_record.setEnabled(has_proj and (rec or not (busy or opening or auto)))
+        mode = self.auto_mode.currentData()
+        self.b_auto.setEnabled(has_proj and mode in ("timer", "person")
+                               and (auto or not (rec or busy or opening)))
         locked = rec
         self.b_tare.setEnabled(not locked)
         self.b_tare.setToolTip("Tare is locked while recording." if locked else
@@ -1469,6 +1944,7 @@ class CapturePage(BasePage):
         return True
 
     def shutdown(self) -> None:
+        self._stop_auto(stop_take=False)
         self._timer.stop()
         self.state.set_busy("export", None)
         s, self._session = self._session, None

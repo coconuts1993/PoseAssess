@@ -36,17 +36,24 @@ class PoseBackendSpec:
 # in joint angles are attributable purely to the 2D model. That is the clean
 # benchmark axis.
 POSE_BACKENDS: dict[str, PoseBackendSpec] = {
+    # Speed tiers (keys kept for saved projects; models = rtmlib's solution modes):
+    #   fast     = RTMPose-s 256x192 + YOLOX-tiny      medium = RTMPose-m 256x192 + YOLOX-m
+    #   accurate = RTMPose-x 384x288 + YOLOX-x         latest = RTMW-x 384x288 + YOLOX-m (133 kp)
+    # deploy/download_models.py pre-downloads the same tiers.
     "rtmpose_lite": PoseBackendSpec(
-        "rtmpose_lite", "RTMPose-t · HALPE_26 (lightweight)", True,
+        "rtmpose_lite", "Fast · RTMPose-s + YOLOX-tiny · HALPE_26", True,
         "Body_with_feet", "lightweight", "HALPE_26"),
     "rtmpose": PoseBackendSpec(
-        "rtmpose", "RTMPose-m · HALPE_26 (balanced)", True,
+        "rtmpose", "Medium · RTMPose-m + YOLOX-m · HALPE_26", True,
         "Body_with_feet", "balanced", "HALPE_26"),
     "rtmpose_perf": PoseBackendSpec(
-        "rtmpose_perf", "RTMPose-x · HALPE_26 (performance)", True,
+        "rtmpose_perf", "Accurate · RTMPose-x 384 + YOLOX-x · HALPE_26", True,
         "Body_with_feet", "performance", "HALPE_26"),
+    "rtmw_perf": PoseBackendSpec(
+        "rtmw_perf", "Latest · RTMW-x 384 · COCO_133 whole body (face + hands)", True,
+        "Whole_body", "performance", "COCO_133"),
     "wholebody": PoseBackendSpec(
-        "wholebody", "DWPose · COCO_133 wholebody (balanced)", True,
+        "wholebody", "Whole body · RTMW-x-l 256 · COCO_133", True,
         "Whole_body", "balanced", "COCO_133"),
     # --- external plugins (produce OpenPose JSON) ---
     "mediapipe": PoseBackendSpec(

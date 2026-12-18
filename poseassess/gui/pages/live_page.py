@@ -5,8 +5,14 @@ same streams are used; otherwise this page opens them itself (a webcam cannot be
 so close them here before recording on 3b). 2D keypoints come from RTMPose (rtmlib, onnxruntime
 GPU when available), 3D from ``calibration/Calib.toml``; see ``poseassess.core.realtime``.
 
-Nothing is written into the project unless "Save CSV" is checked (``live/live_<time>.csv``).
-The offline pipeline (4. Run: Pose2Sim + OpenSim IK) is unchanged.
+Head pose (``core.realtime.headpose``): yaw / pitch / roll of the head from the face and head
+keypoints, relative to "facing cam01" or to the pose at "Zero head", with a head avatar and the
+head axes drawn on the previews. "● Record" writes a session folder while the view runs
+(``live/session_<time>/``: 2D per camera, 3D .csv/.trc, angles, head_pose.csv; see
+``core.realtime.record``).
+
+Nothing is written into the project unless "Save CSV" is checked (``live/live_<time>.csv``) or a
+recording is made. The offline pipeline (4. Run: Pose2Sim + OpenSim IK) is unchanged.
 """
 from __future__ import annotations
 
@@ -20,7 +26,7 @@ from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
-    QMessageBox, QPushButton, QSizePolicy, QSpinBox, QSplitter, QTableWidget,
+    QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox, QSplitter, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
@@ -32,6 +38,8 @@ SIZES = ["As in 3b. Capture", "1280x720", "960x540", "640x480"]
 ANGLE_LABELS = {"RKnee": "Knee R", "LKnee": "Knee L", "RHip": "Hip R", "LHip": "Hip L",
                 "RElbow": "Elbow R", "LElbow": "Elbow L", "RShoulder": "Shoulder R",
                 "LShoulder": "Shoulder L", "Trunk": "Trunk lean"}
+HEAD_ROWS = ["Head yaw (+ left)", "Head pitch (+ up)", "Head roll (+ right)"]
+HEAD_AXIS_COLORS = [(0, 0, 255), (0, 200, 0), (255, 80, 0)]  # forward / left / up (BGR)
 
 
 class _Bridge(QObject):
@@ -52,10 +60,18 @@ class LivePage(BasePage):
         self._last_new = 0.0
         self._disp_lat: list[float] = []
         self._preview_t = 0.0
+        self._head_t = 0.0
+        self._proc = None            # LiveProcessor (head pose + recording) of the running view
+        self._head_tracker = None
+        self._avatar = None
+        self._avatar_R = None
+        self._calib_cams = None
+        self._rec_note = ""
         self._build()
         self._timer = QTimer(self)
         self._timer.setInterval(33)
         self._timer.timeout.connect(self._tick)
+        self._set_controls()
 
     # ------------------------------------------------------------------- UI
     def _build(self):
@@ -68,9 +84,9 @@ class LivePage(BasePage):
         box = QGroupBox("Live 3D skeleton (prototype)")
         form = QFormLayout(box)
         self.mode = QComboBox()
-        self.mode.addItem("Lightweight (RTMPose-s, fastest)", "lightweight")
-        self.mode.addItem("Balanced (RTMPose-m)", "balanced")
-        self.mode.addItem("Performance (RTMPose-x, slow)", "performance")
+        self.mode.addItem("Fast (RTMPose-s + YOLOX-tiny)", "lightweight")
+        self.mode.addItem("Medium (RTMPose-m + YOLOX-m)", "balanced")
+        self.mode.addItem("Accurate (RTMPose-x 384, slow)", "performance")
         self.mode.setCurrentIndex(1)
         self.device = QComboBox()
         self.device.addItem("Auto", "auto")
@@ -104,7 +120,42 @@ class LivePage(BasePage):
         self.start_btn.setMinimumHeight(34)
         self.start_btn.clicked.connect(self._toggle)
         form.addRow(self.start_btn)
+        self.rec_btn = QPushButton("● Record")
+        self.rec_btn.setToolTip("Record while the live view runs: live/session_<time>/ with the 2D "
+                                "keypoints of every camera, 3D points (.csv + .trc), angles and "
+                                "head_pose.csv.")
+        self.rec_btn.clicked.connect(self._toggle_record)
+        form.addRow(self.rec_btn)
         lv.addWidget(box)
+
+        hbox = QGroupBox("Head pose")
+        hv = QVBoxLayout(hbox)
+        self.head_on = QCheckBox("Head pose and avatar (3D only)")
+        self.head_on.setChecked(True)
+        self.head_on.setToolTip("Yaw / pitch / roll of the head from nose, eyes, ears, head top "
+                                "and neck (triangulated). 0 = facing cam01 with the head upright, "
+                                "or the pose at \"Zero head\".")
+        hv.addWidget(self.head_on)
+        self.head_view = QLabel("<small>Start the live view.</small>")
+        self.head_view.setFixedSize(220, 220)
+        self.head_view.setAlignment(Qt.AlignCenter)
+        self.head_view.setStyleSheet("background:#1e2329;color:#888")
+        hv.addWidget(self.head_view, 0, Qt.AlignHCenter)
+        hr = QHBoxLayout()
+        self.b_zero = QPushButton("Zero head")
+        self.b_zero.setToolTip("Make the current head pose 0 deg (yaw, pitch and roll).")
+        self.b_zero.clicked.connect(self._zero_head)
+        self.b_unzero = QPushButton("Reset")
+        self.b_unzero.setToolTip("Angles relative to facing cam01 with the head upright again.")
+        self.b_unzero.clicked.connect(self._reset_head)
+        hr.addWidget(self.b_zero)
+        hr.addWidget(self.b_unzero)
+        hv.addLayout(hr)
+        self.head_axes = QCheckBox("Head axes on the previews")
+        self.head_axes.setChecked(True)
+        self.head_axes.setToolTip("Red = forward, green = left, blue = up.")
+        hv.addWidget(self.head_axes)
+        lv.addWidget(hbox)
 
         self.stats = QLabel("<small>Stopped.</small>")
         self.stats.setWordWrap(True)
@@ -112,19 +163,26 @@ class LivePage(BasePage):
         self.stats.setAlignment(Qt.AlignTop | Qt.AlignLeft)
         lv.addWidget(self.stats)
 
-        self.angles = QTableWidget(len(ANGLE_LABELS), 1)
+        self.angles = QTableWidget(len(ANGLE_LABELS) + len(HEAD_ROWS), 1)
         self.angles.setHorizontalHeaderLabels(["deg"])
-        self.angles.setVerticalHeaderLabels(list(ANGLE_LABELS.values()))
+        self.angles.setVerticalHeaderLabels(list(ANGLE_LABELS.values()) + HEAD_ROWS)
         self.angles.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.angles.setEditTriggers(QTableWidget.NoEditTriggers)
-        for i in range(len(ANGLE_LABELS)):
+        for i in range(len(ANGLE_LABELS) + len(HEAD_ROWS)):
             self.angles.setItem(i, 0, QTableWidgetItem("-"))
+        self.angles.setMinimumHeight(12 * 24 + 30)
         lv.addWidget(self.angles, 1)
         note = QLabel("<small>Geometric angles for live feedback (knee/elbow: 0 = straight). "
                       "Clinical joint angles: 4. Run (OpenSim IK).</small>")
         note.setWordWrap(True)
         lv.addWidget(note)
-        split.addWidget(left)
+        scroll = QScrollArea()  # the left column is taller than small screens
+        scroll.setWidget(left)
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setMinimumWidth(320)
+        split.addWidget(scroll)
 
         right = QWidget()
         rv = QVBoxLayout(right)
@@ -157,8 +215,16 @@ class LivePage(BasePage):
         self.start_btn.setText("Stop" if running else ("Starting…" if self._starting else "Start"))
         self.start_btn.setEnabled(not self._starting)
         for w in (self.mode, self.device, self.det_every, self.size, self.smooth, self.only2d,
-                  self.save_csv):
+                  self.save_csv, self.head_on):
             w.setEnabled(not running and not self._starting)
+        recording = self._proc is not None and self._proc.recorder is not None
+        self.rec_btn.setEnabled(running and self.state.project is not None)
+        self.rec_btn.setText("■ Stop recording" if recording else "● Record")
+        self.rec_btn.setStyleSheet("background:#e05c5c; color:white; font-weight:600;"
+                                   if recording else "")
+        head = running and self._head_tracker is not None
+        self.b_zero.setEnabled(head)
+        self.b_unzero.setEnabled(head)
 
     # ------------------------------------------------------------- lifecycle
     def on_project_changed(self, project):
@@ -295,7 +361,20 @@ class LivePage(BasePage):
                 QMessageBox.critical(self, "Live 3D", out["error"])
             return
         from poseassess.core.realtime.engine import EngineConfig, RealtimeEngine
+        from poseassess.core.realtime.record import LiveProcessor
 
+        self._calib_cams = out.get("calib")
+        self._head_tracker = self._avatar = self._avatar_R = None
+        if self.head_on.isChecked() and self._calib_cams:
+            from poseassess.core.realtime.avatar import HeadAvatar
+            from poseassess.core.realtime.headpose import HeadPoseTracker, world_head_ref
+
+            # reference: facing cam01 (its optical axis = row 2 of world->camera R), Z up
+            self._head_tracker = HeadPoseTracker(world_head_ref([0.0, 0.0, 1.0],
+                                                                self._calib_cams[0].R[2]))
+            self._avatar = HeadAvatar()
+        self._proc = LiveProcessor(self._head_tracker)
+        self._rec_note = ""
         csv_path = None
         if self.save_csv.isChecked() and self.state.project is not None:
             csv_path = (self.state.project.root / "live"
@@ -304,10 +383,12 @@ class LivePage(BasePage):
         self._device = out["device"]
         self._engine = RealtimeEngine(self._streams, out["ests"], out.get("calib"),
                                       EngineConfig(smooth=self.smooth.isChecked()),
-                                      csv_path=csv_path)
+                                      csv_path=csv_path, on_result=self._proc)
         self._engine.start()
         if out.get("fallback"):
             self._engine.warnings.append(out["fallback"] + " (see README_LIVE.md)")
+        if self.head_on.isChecked() and not self._calib_cams:
+            self.head_view.setText("<small>Head pose needs 3D (a calibration).</small>")
         self._set_previews(len(self._streams))
         self.view3d.set_cameras(out.get("poses", []))
         self.view3d.reset_view()
@@ -332,10 +413,83 @@ class LivePage(BasePage):
         eng, self._engine = self._engine, None
         if eng is not None:
             eng.stop()
+            self._finish_record()
             s = eng.stats.summary()
             self.stats.setText(self._stats_html(s, final=True))
+        self._proc = None
         self._release()
         self._set_controls()
+
+    # ----------------------------------------------------------- record / head
+    def _toggle_record(self):
+        proc, proj = self._proc, self.state.project
+        if proc is None or self._engine is None or proj is None:
+            return
+        if proc.recorder is not None:
+            self._finish_record()
+        else:
+            from poseassess.core.realtime.record import LiveRecorder
+
+            has3d = self._engine.calib is not None
+            folder = proj.root / "live" / f"session_{datetime.now():%Y%m%d_%H%M%S}"
+            try:
+                proc.recorder = LiveRecorder(folder, list(self._streams),
+                                             proj.calib_toml if has3d else None, has3d=has3d)
+            except OSError as e:
+                QMessageBox.critical(self, "Record", f"Cannot write {folder}:\n{e}")
+                return
+            self._rec_note = ""
+        self._set_controls()
+
+    def _finish_record(self):
+        proc = self._proc
+        rec = proc.recorder if proc is not None else None
+        if rec is None:
+            return
+        proc.recorder = None
+        try:
+            folder = rec.close()
+            self._rec_note = (f"Saved {folder.name}: {rec.frames} frames, "
+                              f"{rec.elapsed_s:.1f} s<br>{folder}")
+        except OSError as e:
+            log.exception("closing the live recording failed")
+            self._rec_note = f"<span style='color:#e05c5c'>Recording not complete: {e}</span>"
+        self._set_controls()
+
+    def _zero_head(self):
+        tr = self._head_tracker
+        if tr is not None and not tr.zero():
+            QMessageBox.information(self, "Head pose", "No head is tracked right now: look at "
+                                    "the cameras and click again.")
+
+    def _reset_head(self):
+        if self._head_tracker is not None:
+            self._head_tracker.reset_zero()
+
+    def _update_head(self):
+        """Avatar panel + head rows of the table (at most ~20 Hz)."""
+        tr = self._head_tracker
+        if tr is None or self._avatar is None:
+            return
+        now = time.perf_counter()
+        if now - self._head_t < 0.05:
+            return
+        self._head_t = now
+        import cv2
+
+        from poseassess.core.realtime.avatar import render_head_panel
+
+        head = tr.last
+        img, self._avatar_R = render_head_panel(self._avatar, head, tr.zeroed, 220,
+                                                self._avatar_R)
+        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+        qimg = QImage(rgb.data, rgb.shape[1], rgb.shape[0], rgb.strides[0],
+                      QImage.Format_RGB888).copy()
+        self.head_view.setPixmap(QPixmap.fromImage(qimg))
+        ypr = head["ypr"] if head and head.get("valid") else (float("nan"),) * 3
+        base = len(ANGLE_LABELS)
+        for i, v in enumerate(ypr):
+            self.angles.item(base + i, 0).setText("-" if v != v else f"{v:+.0f}")
 
     # ---------------------------------------------------------------- update
     def _tick(self):
@@ -359,6 +513,7 @@ class LivePage(BasePage):
                 for i, k in enumerate(ANGLE_LABELS):
                     v = r.angles.get(k, float("nan"))
                     self.angles.item(i, 0).setText("-" if v != v else f"{v:.0f}")
+            self._update_head()
         if now - self._preview_t >= 0.1:  # previews at ~10 Hz: cheap
             self._preview_t = now
             self._update_previews(r)
@@ -368,6 +523,15 @@ class LivePage(BasePage):
                 html += "<br><b style='color:#e0a94c'>No new frames - camera stopped?</b>"
             if eng.warnings:
                 html += "<br><small style='color:#e0a94c'>" + "<br>".join(eng.warnings) + "</small>"
+            proc = self._proc
+            rec = proc.recorder if proc is not None else None
+            if rec is not None:
+                html += (f"<br><b style='color:#e05c5c'>● REC</b> {rec.dir.name}: "
+                         f"{rec.frames} frames, {rec.elapsed_s:.1f} s")
+            elif self._rec_note:
+                html += f"<br><small>{self._rec_note}</small>"
+            if proc is not None and proc.error:
+                html += f"<br><small style='color:#e05c5c'>Head pose / recording: {proc.error}</small>"
             self.stats.setText(html)
 
     def _stats_html(self, s: dict, final: bool = False) -> str:
@@ -387,6 +551,23 @@ class LivePage(BasePage):
         if getattr(self, "_csv_path", None):
             txt += f"<br><small>CSV: {self._csv_path}</small>"
         return txt
+
+    def _draw_head_axes(self, img, i: int, frame_size, sc: float) -> None:
+        tr, cams = self._head_tracker, self._calib_cams
+        if tr is None or not cams or i >= len(cams) or not self.head_axes.isChecked():
+            return
+        import cv2
+
+        from poseassess.core.realtime.headpose import project_head_axes
+
+        px = project_head_axes(tr.last, cams[i], frame_size)
+        if px is None:
+            return
+        px = px * sc
+        o = (int(px[0, 0]), int(px[0, 1]))
+        for k in range(3):
+            cv2.arrowedLine(img, o, (int(px[k + 1, 0]), int(px[k + 1, 1])), HEAD_AXIS_COLORS[k],
+                            2, cv2.LINE_AA, tipLength=0.2)
 
     def _update_previews(self, r):
         if not self._previews:
@@ -411,6 +592,7 @@ class LivePage(BasePage):
                     if s[a] >= 0.3 and s[b] >= 0.3:
                         cv2.line(img, (int(k[a, 0]), int(k[a, 1])), (int(k[b, 0]), int(k[b, 1])),
                                  col[sd], 2, cv2.LINE_AA)
+            self._draw_head_axes(img, i, (w, h), sc)
             img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
             qimg = QImage(img.data, img.shape[1], img.shape[0], img.strides[0],
                           QImage.Format_RGB888).copy()
